@@ -14,6 +14,12 @@ build.cmd
 
 Обмеження компілятора: лише C# 5 — без `$"..."`, `?.`, `nameof`.
 
+Значок `DiskUsage.ico` (міні-treemap у кольорах карти) генерується скриптом і вшивається в exe під час збірки:
+
+```
+powershell -ExecutionPolicy Bypass -File tools\make-icon.ps1
+```
+
 ## Запуск
 
 ```

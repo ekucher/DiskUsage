@@ -1066,7 +1066,7 @@ namespace DiskUsage
             MinimumSize = new Size(Dpi(700), Dpi(450));
             StartPosition = FormStartPosition.CenterScreen;
 
-            try { Icon = Native.GetIcon(Path.GetPathRoot(Environment.SystemDirectory), 0, Native.SHGFI_LARGEICON); } catch { }
+            Icon = LoadAppIcon();
 
             BuildIcons();
             BuildUi();
@@ -1101,6 +1101,20 @@ namespace DiskUsage
             const uint small = Native.SHGFI_SMALLICON | Native.SHGFI_USEFILEATTRIBUTES;
             AddIcon(IconKeyDir, Native.GetIcon("folder", Native.ATTR_DIRECTORY, small));
             AddIcon(IconKeyFile, Native.GetIcon("file", Native.ATTR_NORMAL, small));
+        }
+
+        /// <summary>Значок програми з вбудованого ресурсу (усі розміри, щоб і заголовок, і Alt+Tab були чіткими).
+        /// Якщо збірка без ресурсу — значок, вшитий у сам exe.</summary>
+        static Icon LoadAppIcon()
+        {
+            try
+            {
+                using (var s = typeof(MainForm).Assembly.GetManifestResourceStream("DiskUsage.ico"))
+                    if (s != null) return new Icon(s);
+            }
+            catch { }
+            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { return null; }
         }
 
         int AddIcon(string key, Icon ico)
