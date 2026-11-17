@@ -609,6 +609,18 @@ namespace DiskUsage
         const int SeenIdShards = 64; // степінь двійки: індекс частини = fileId & (SeenIdShards - 1)
         readonly HashSet<long>[] seenIds = Enumerable.Range(0, SeenIdShards).Select(i => new HashSet<long>()).ToArray();
 
+        /// <summary>Як саме побудовано дерево, якщо не звичайним обходом (для рядка стану), інакше null.</summary>
+        public volatile string Method;
+
+        /// <summary>Скидає лічильники після невдалої спроби іншим способом, перед звичайним обходом.</summary>
+        public void ResetCounters()
+        {
+            FileCount = DirCount = Bytes = ErrorDirs = CloudFiles = HardlinkDuplicates = HardlinkBytes = 0;
+            Ext.Clear();
+            lock (BigFiles) BigFiles.Clear();
+            foreach (var set in seenIds) lock (set) set.Clear();
+        }
+
         public static string ExtOf(string name)
         {
             int dot = name.LastIndexOf('.');
@@ -2872,11 +2884,23 @@ namespace DiskUsage
         /// Єдине місце вибору способу сканування: сюди підключається швидке читання MFT.</summary>
         static Node ScanTree(Scanner sc, string path)
         {
-            // TODO(MFT): швидке сканування цілого тому NTFS через MFT (MftScanner, окремий файл).
-            //   string reason;
-            //   if (MftScanner.CanUse(path, out reason))
-            //       return MftScanner.Scan(path, sc, () => sc.Cancel, s => sc.Current = s);
-            //   // інакше (не NTFS, не корінь тому, немає прав) — звичайний обхід нижче; reason можна показати в рядку стану
+            // Цілий том NTFS з правами адміністратора — читаємо MFT напряму (у рази швидше).
+            // Інакше (не NTFS, не корінь тому, немає прав) або якщо читання MFT не вдалося — звичайний обхід.
+            string reason;
+            if (MftScanner.CanUse(path, out reason))
+            {
+                try
+                {
+                    Node root = MftScanner.Scan(path, sc, () => sc.Cancel, s => sc.Current = s);
+                    sc.Method = "швидке читання MFT";
+                    return root;
+                }
+                catch (Exception ex)
+                {
+                    sc.ResetCounters();
+                    sc.Method = "звичайний обхід (MFT не прочитано: " + ex.Message + ")";
+                }
+            }
             return sc.Scan(path);
         }
 
@@ -2948,6 +2972,7 @@ namespace DiskUsage
                     Display.Size(root.Size), Display.Size(root.Logical), Display.Num(root.Files), Display.Num(root.Dirs),
                     stopwatch.Elapsed.TotalSeconds)
             };
+            if (sc.Method != null) parts.Add(sc.Method);
             if (sc.ErrorDirs > 0) parts.Add("не прочитано папок: " + Display.Num(sc.ErrorDirs));
             if (sc.HardlinkDuplicates > 0)
                 parts.Add("жорсткі посилання враховано один раз (" + Display.Num(sc.HardlinkDuplicates) + " повторів, " + Display.Size(sc.HardlinkBytes) + ")");
