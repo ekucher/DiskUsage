@@ -1,5 +1,6 @@
 // Disk Usage — показує, що займає місце на дисках Windows.
-// Збірка: build.cmd (потрібен лише .NET Framework 4.x, який є в кожній Windows 10/11).
+// Збірка: build.cmd (потрібен лише .NET Framework 4.x, який є в кожній Windows 10/11; мова — C# 5).
+// Опис можливостей, правил підрахунку й обмежень — у README.md.
 
 using System;
 using System.Collections.Concurrent;
