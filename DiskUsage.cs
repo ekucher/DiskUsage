@@ -13,6 +13,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -20,7 +21,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Disk Usage")]
 [assembly: System.Reflection.AssemblyProduct("Disk Usage")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
 
 namespace DiskUsage
 {
@@ -1012,6 +1013,542 @@ namespace DiskUsage
         }
     }
 
+    // ───────────────────────────── Носій і фрагментація ─────────────────────────────
+
+    enum MediaKind { Unknown, Hdd, Ssd, NvmeSsd, Virtual }
+
+    /// <summary>Фізичний носій під томом. Визначається без прав адміністратора.</summary>
+    sealed class MediaInfo
+    {
+        public MediaKind Kind;
+        public bool Raid, Usb;
+        public string Model = "";
+
+        public bool IsSolidState { get { return Kind == MediaKind.Ssd || Kind == MediaKind.NvmeSsd; } }
+
+        public string Label
+        {
+            get
+            {
+                string s;
+                switch (Kind)
+                {
+                    case MediaKind.NvmeSsd: s = "NVMe SSD"; break;
+                    case MediaKind.Ssd: s = "SSD"; break;
+                    case MediaKind.Hdd: s = "HDD"; break;
+                    case MediaKind.Virtual: s = "Віртуальний"; break;
+                    default: return "невідомо";
+                }
+                if (Usb) s = "USB " + s;
+                if (Raid) s += " · RAID";
+                return s;
+            }
+        }
+    }
+
+    /// <summary>Розміщення частини файлу на диску: VCN (зміщення у файлі) → LCN (кластер тому).</summary>
+    struct Extent
+    {
+        public long Vcn, Lcn, Length;   // Lcn = -1 — віртуальний діапазон (розріджений або стиснений файл)
+        public bool IsVirtual { get { return Lcn < 0; } }
+    }
+
+    /// <summary>Запити до томів і пристроїв зберігання: тип носія, файлова система, розміщення файлів.</summary>
+    static class Storage
+    {
+        const uint FILE_READ_ATTRIBUTES = 0x80, SYNCHRONIZE = 0x100000, GENERIC_READ = 0x80000000;
+        const uint FILE_SHARE_ALL = 0x7, OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400;
+        public const uint FSCTL_GET_RETRIEVAL_POINTERS = 0x90073, FSCTL_GET_VOLUME_BITMAP = 0x9006F, FSCTL_MOVE_FILE = 0x90074;
+        public const int ERROR_HANDLE_EOF = 38, ERROR_MORE_DATA = 234;
+
+        const int StorageDeviceProperty = 0, StorageDeviceSeekPenaltyProperty = 7;
+        const int BusTypeUsb = 7, BusTypeVirtual = 14, BusTypeFileBackedVirtual = 15, BusTypeNvme = 17;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+                                                 uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inSize,
+                                                  byte[] outBuf, int outSize, out int returned, IntPtr overlapped);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetVolumeNameForVolumeMountPointW(string mountPoint, StringBuilder volumeName, int length);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetVolumeInformationW(string root, StringBuilder volumeName, int volumeNameSize, out uint serial,
+                                                 out uint maxComponent, out uint flags, StringBuilder fsName, int fsNameSize);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetDiskFreeSpaceW(string root, out uint sectorsPerCluster, out uint bytesPerSector,
+                                             out uint freeClusters, out uint totalClusters);
+
+        /// <summary>Пристрій тому («\\?\Volume{guid}», без завершального «\»), на якому лежить path; null — невідомо.</summary>
+        public static string VolumeDevice(string path)
+        {
+            string root = Native.VolumeRoot(path);
+            if (root == null) return null;
+            var sb = new StringBuilder(64);
+            return GetVolumeNameForVolumeMountPointW(root, sb, sb.Capacity) ? sb.ToString().TrimEnd('\\') : null;
+        }
+
+        public static string FileSystemName(string path)
+        {
+            string root = Native.VolumeRoot(path);
+            if (root == null) return "";
+            var name = new StringBuilder(64); var fs = new StringBuilder(32);
+            uint serial, maxComponent, flags;
+            return GetVolumeInformationW(root, name, name.Capacity, out serial, out maxComponent, out flags, fs, fs.Capacity)
+                ? fs.ToString() : "";
+        }
+
+        /// <summary>Розмір кластера і частка вільного місця тому; false — не вдалося дізнатися.</summary>
+        public static bool ClusterInfo(string path, out long clusterSize, out double freeShare)
+        {
+            clusterSize = 0; freeShare = 0;
+            string root = Native.VolumeRoot(path);
+            uint spc, bps, free, total;
+            if (root == null || !GetDiskFreeSpaceW(root, out spc, out bps, out free, out total) || total == 0) return false;
+            clusterSize = (long)spc * bps;
+            freeShare = (double)free / total;
+            return true;
+        }
+
+        public static MediaInfo QueryMedia(string path)
+        {
+            var info = new MediaInfo();
+            string device = VolumeDevice(path);
+            if (device == null) return info;
+            // Доступ 0: властивості пристрою читаються без прав адміністратора
+            using (var h = CreateFileW(device, 0, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+            {
+                if (h.IsInvalid) return info;
+                // STORAGE_DEVICE_DESCRIPTOR: VendorIdOffset @12, ProductIdOffset @16, BusType @28
+                byte[] d = QueryProperty(h, StorageDeviceProperty, 1024);
+                if (d == null) return info;
+                int bus = BitConverter.ToInt32(d, 28);
+                info.Model = (DescriptorString(d, 12) + " " + DescriptorString(d, 16)).Trim();
+                info.Usb = bus == BusTypeUsb;
+                // За контролером Intel RST шина завжди «RAID», тож NVMe впізнаємо ще й за ідентифікатором пристрою
+                bool nvme = bus == BusTypeNvme || info.Model.IndexOf("NVMe", StringComparison.OrdinalIgnoreCase) >= 0;
+                info.Raid = info.Model.IndexOf("RAID", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (bus == BusTypeVirtual || bus == BusTypeFileBackedVirtual) { info.Kind = MediaKind.Virtual; return info; }
+                if (nvme) { info.Kind = MediaKind.NvmeSsd; return info; }
+                // DEVICE_SEEK_PENALTY_DESCRIPTOR: IncursSeekPenalty @8 — у HDD є час позиціонування головки, у SSD немає
+                byte[] seek = QueryProperty(h, StorageDeviceSeekPenaltyProperty, 12);
+                if (seek != null) info.Kind = seek[8] != 0 ? MediaKind.Hdd : MediaKind.Ssd;
+            }
+            return info;
+        }
+
+        static byte[] QueryProperty(SafeFileHandle h, int propertyId, int outSize)
+        {
+            var query = new byte[12];                       // STORAGE_PROPERTY_QUERY, QueryType = PropertyStandardQuery (0)
+            BitConverter.GetBytes(propertyId).CopyTo(query, 0);
+            var result = new byte[outSize];
+            int returned;
+            return DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, query, query.Length, result, outSize, out returned, IntPtr.Zero)
+                ? result : null;
+        }
+
+        static string DescriptorString(byte[] d, int offsetField)
+        {
+            int off = BitConverter.ToInt32(d, offsetField);
+            if (off <= 0 || off >= d.Length) return "";
+            int end = off;
+            while (end < d.Length && d[end] != 0) end++;
+            return Encoding.ASCII.GetString(d, off, end - off).Trim();
+        }
+
+        // ── Розміщення файлів ──
+
+        /// <summary>Відкриває файл лише для читання атрибутів: цього досить, щоб дізнатися й змінити розміщення.</summary>
+        public static SafeFileHandle OpenForLayout(string path)
+        {
+            return CreateFileW(Native.LongPath(path), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_ALL, IntPtr.Zero,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
+        }
+
+        /// <summary>Відкриває том для читання бітової карти й переміщення кластерів (потрібні права адміністратора).</summary>
+        public static SafeFileHandle OpenVolume(string anyPathOnVolume)
+        {
+            string device = VolumeDevice(anyPathOnVolume);
+            if (device == null) throw new IOException("Не вдалося визначити том для " + anyPathOnVolume);
+            var h = CreateFileW(device, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return h;
+        }
+
+        /// <summary>Читає розміщення файлу. 0 — гаразд (порожній список: файл цілком у MFT або порожній), інакше код Win32.</summary>
+        public static int GetExtents(SafeFileHandle h, List<Extent> extents)
+        {
+            extents.Clear();
+            var input = new byte[8];                        // STARTING_VCN_INPUT_BUFFER
+            var output = new byte[64 * 1024];               // RETRIEVAL_POINTERS_BUFFER
+            long vcn = 0;
+            while (true)
+            {
+                BitConverter.GetBytes(vcn).CopyTo(input, 0);
+                int returned;
+                bool ok = DeviceIoControl(h, FSCTL_GET_RETRIEVAL_POINTERS, input, input.Length, output, output.Length, out returned, IntPtr.Zero);
+                int err = ok ? 0 : Marshal.GetLastWin32Error();
+                if (!ok && err == ERROR_HANDLE_EOF) return 0;
+                if (!ok && err != ERROR_MORE_DATA) return err;
+                // ExtentCount @0, StartingVcn @8, далі пари {NextVcn, Lcn} по 16 байт
+                int count = BitConverter.ToInt32(output, 0);
+                long prev = BitConverter.ToInt64(output, 8);
+                for (int i = 0; i < count; i++)
+                {
+                    long next = BitConverter.ToInt64(output, 16 + i * 16);
+                    long lcn = BitConverter.ToInt64(output, 24 + i * 16);
+                    extents.Add(new Extent { Vcn = prev, Lcn = lcn, Length = next - prev });
+                    prev = next;
+                }
+                if (ok) return 0;
+                if (count == 0) return ERROR_MORE_DATA;      // захист від нескінченного циклу
+                vcn = prev;
+            }
+        }
+
+        /// <summary>Кількість суцільних шматків на диску (сусідні діапазони, що йдуть впритул, — один шматок).</summary>
+        public static int CountFragments(List<Extent> extents)
+        {
+            int fragments = 0;
+            long expectedLcn = long.MinValue;
+            foreach (var e in extents)
+            {
+                if (e.IsVirtual) { expectedLcn = long.MinValue; continue; }
+                if (e.Lcn != expectedLcn) fragments++;
+                expectedLcn = e.Lcn + e.Length;
+            }
+            return fragments;
+        }
+
+        /// <summary>Фрагментів у файлі: 0 — файл цілком у MFT або порожній; null — не вдалося прочитати.</summary>
+        public static int? Fragments(string path)
+        {
+            using (var h = OpenForLayout(path))
+            {
+                if (h.IsInvalid) return null;
+                var extents = new List<Extent>();
+                return GetExtents(h, extents) == 0 ? CountFragments(extents) : (int?)null;
+            }
+        }
+
+        /// <summary>Обходить усі файли під dir (без junction і точок монтування, тобто в межах тому).</summary>
+        public static void WalkFiles(string dir, Action<string, DirEntry> onFile, Func<bool> cancelled)
+        {
+            var stack = new Stack<string>();
+            stack.Push(dir.EndsWith("\\") ? dir : dir + "\\");
+            var entries = new List<DirEntry>();
+            while (stack.Count > 0 && !cancelled())
+            {
+                string path = stack.Pop();
+                entries.Clear();
+                Native.ReadDirectory(path, entries);
+                foreach (var e in entries)
+                {
+                    if ((e.Attributes & Native.ATTR_DIRECTORY) != 0)
+                    {
+                        if ((e.Attributes & Native.ATTR_REPARSE) == 0) stack.Push(path + e.Name + "\\");
+                    }
+                    else if ((e.Attributes & Native.ATTR_REPARSE) == 0) onFile(path + e.Name, e);
+                }
+            }
+        }
+    }
+
+    enum DefragOutcome { AlreadyContiguous, Defragmented, Skipped, Failed, Cancelled }
+
+    sealed class DefragResult
+    {
+        public string Path, Note;
+        public int Before, After;
+        public DefragOutcome Outcome;
+    }
+
+    /// <summary>
+    /// Дефрагментація окремих файлів штатним механізмом NTFS (FSCTL_MOVE_FILE), як у Windows Defrag і Sysinternals Contig.
+    /// Файлова система сама копіює кластери і перемикає на них файл атомарно, тож дані не можуть зіпсуватися:
+    /// у гіршому разі файл просто лишиться де був. Потрібні права адміністратора.
+    /// </summary>
+    sealed class Defragmenter : IDisposable
+    {
+        const int MoveChunkClusters = 4096;   // переносимо порціями, щоб можна було зупинити і показати прогрес
+        const int MaxPlacementAttempts = 3;
+        const int CancelledCode = -1;
+
+        readonly SafeFileHandle volume;
+        byte[] bitmap;                        // знімок карти тому: 1 біт на кластер, 1 — зайнятий
+        long totalClusters;
+        long searchFrom;                      // next-fit: наступний пошук продовжує з місця попереднього розміщення
+
+        public Defragmenter(string anyPathOnVolume)
+        {
+            volume = Storage.OpenVolume(anyPathOnVolume);
+            LoadBitmap();
+        }
+
+        public void Dispose() { volume.Dispose(); }
+
+        void LoadBitmap()
+        {
+            var input = new byte[8];                         // STARTING_LCN_INPUT_BUFFER
+            var output = new byte[1 << 20];                  // VOLUME_BITMAP_BUFFER: StartingLcn @0, BitmapSize @8, біти з @16
+            long lcn = 0;
+            while (true)
+            {
+                BitConverter.GetBytes(lcn).CopyTo(input, 0);
+                int returned;
+                bool ok = Storage.DeviceIoControl(volume, Storage.FSCTL_GET_VOLUME_BITMAP, input, input.Length, output, output.Length, out returned, IntPtr.Zero);
+                int err = ok ? 0 : Marshal.GetLastWin32Error();
+                if (!ok && err != Storage.ERROR_MORE_DATA) throw new Win32Exception(err);
+                long start = BitConverter.ToInt64(output, 0);
+                long clustersFromStart = BitConverter.ToInt64(output, 8);
+                if (bitmap == null)
+                {
+                    totalClusters = start + clustersFromStart;
+                    bitmap = new byte[(totalClusters + 7) / 8];
+                }
+                int bytes = Math.Max(0, returned - 16);
+                int dest = (int)(start / 8);
+                Buffer.BlockCopy(output, 16, bitmap, dest, Math.Min(bytes, bitmap.Length - dest));
+                if (ok) return;
+                lcn = start + (long)bytes * 8;
+            }
+        }
+
+        bool IsFree(long lcn) { return (bitmap[lcn >> 3] & (1 << (int)(lcn & 7))) == 0; }
+
+        void MarkUsed(long start, long count)
+        {
+            for (long c = start; c < start + count; c++) bitmap[c >> 3] |= (byte)(1 << (int)(c & 7));
+        }
+
+        /// <summary>Шукає суцільну вільну ділянку з need кластерів: спершу від останнього розміщення до кінця, потім з початку.</summary>
+        bool FindFreeRun(long need, out long start)
+        {
+            return FindFreeRun(need, searchFrom, totalClusters, out start) || FindFreeRun(need, 0, searchFrom, out start);
+        }
+
+        bool FindFreeRun(long need, long from, long to, out long start)
+        {
+            start = -1;
+            long run = 0;
+            long lcn = from;
+            while (lcn < to)
+            {
+                // Байти карти, повністю зайняті або повністю вільні, обробляємо цілком
+                if ((lcn & 7) == 0 && lcn + 8 <= to)
+                {
+                    byte b = bitmap[lcn >> 3];
+                    if (b == 0xFF) { run = 0; lcn += 8; continue; }
+                    if (b == 0)
+                    {
+                        if (run == 0) start = lcn;
+                        run += 8; lcn += 8;
+                        if (run >= need) return true;
+                        continue;
+                    }
+                }
+                if (IsFree(lcn))
+                {
+                    if (run == 0) start = lcn;
+                    if (++run >= need) return true;
+                }
+                else run = 0;
+                lcn++;
+            }
+            return false;
+        }
+
+        public DefragResult DefragFile(string path, Func<bool> cancelled)
+        {
+            var r = new DefragResult { Path = path };
+            using (var h = Storage.OpenForLayout(path))
+            {
+                if (h.IsInvalid) return Fail(r, Marshal.GetLastWin32Error());
+                var extents = new List<Extent>();
+                int err = Storage.GetExtents(h, extents);
+                if (err != 0) return Fail(r, err);
+                r.Before = r.After = Storage.CountFragments(extents);
+                if (r.Before <= 1) { r.Outcome = DefragOutcome.AlreadyContiguous; return r; }
+                if (extents.Any(e => e.IsVirtual))
+                {
+                    r.Outcome = DefragOutcome.Skipped;
+                    r.Note = "стиснений або розріджений файл";
+                    return r;
+                }
+
+                long clusters = extents.Sum(e => e.Length);
+                int lastError = 0;
+                for (int attempt = 0; attempt < MaxPlacementAttempts; attempt++)
+                {
+                    long target;
+                    if (!FindFreeRun(clusters, out target))
+                    {
+                        r.Outcome = DefragOutcome.Skipped;
+                        r.Note = "немає суцільного вільного місця на " + Display.Num(clusters) + " кластерів";
+                        return r;
+                    }
+                    // Резервуємо одразу: навіть якщо перенесення не вдасться, ця ділянка, найімовірніше, непридатна
+                    MarkUsed(target, clusters);
+                    searchFrom = target + clusters;
+
+                    lastError = MoveAll(h, extents, target, cancelled);
+                    if (Storage.GetExtents(h, extents) == 0) r.After = Storage.CountFragments(extents);
+                    if (lastError == 0)
+                    {
+                        r.Outcome = r.After < r.Before ? DefragOutcome.Defragmented : DefragOutcome.AlreadyContiguous;
+                        return r;
+                    }
+                    if (lastError == CancelledCode) { r.Outcome = DefragOutcome.Cancelled; return r; }
+                    // Ділянку встиг зайняти інший процес або її не можна використати (напр. зарезервована зона MFT) — шукаємо іншу
+                }
+                return Fail(r, lastError);
+            }
+        }
+
+        /// <summary>Переносить файл у ділянку target. Повертає 0, код Win32 або CancelledCode.</summary>
+        int MoveAll(SafeFileHandle file, List<Extent> extents, long target, Func<bool> cancelled)
+        {
+            // MOVE_FILE_DATA: FileHandle @0, StartingVcn @8, StartingLcn @16, ClusterCount @24 — однаково на x86 і x64
+            var buf = new byte[32];
+            bool added = false;
+            try
+            {
+                file.DangerousAddRef(ref added);
+                IntPtr raw = file.DangerousGetHandle();
+                byte[] handleBytes = IntPtr.Size == 8 ? BitConverter.GetBytes(raw.ToInt64()) : BitConverter.GetBytes(raw.ToInt32());
+                handleBytes.CopyTo(buf, 0);
+                foreach (var e in extents.ToArray())
+                {
+                    for (long done = 0; done < e.Length; done += MoveChunkClusters)
+                    {
+                        if (cancelled()) return CancelledCode;
+                        long vcn = e.Vcn + done;
+                        int count = (int)Math.Min(MoveChunkClusters, e.Length - done);
+                        BitConverter.GetBytes(vcn).CopyTo(buf, 8);
+                        BitConverter.GetBytes(target + vcn).CopyTo(buf, 16);
+                        BitConverter.GetBytes(count).CopyTo(buf, 24);
+                        int returned;
+                        if (!Storage.DeviceIoControl(volume, Storage.FSCTL_MOVE_FILE, buf, buf.Length, null, 0, out returned, IntPtr.Zero))
+                            return Marshal.GetLastWin32Error();
+                    }
+                }
+                return 0;
+            }
+            finally
+            {
+                if (added) file.DangerousRelease();
+            }
+        }
+
+        static DefragResult Fail(DefragResult r, int err)
+        {
+            r.Outcome = DefragOutcome.Failed;
+            r.Note = err == Native.ERROR_ACCESS_DENIED ? "файл зайнятий системою або немає доступу" : new Win32Exception(err).Message;
+            return r;
+        }
+    }
+
+    /// <summary>Вікно довгої операції: журнал, прогрес і кнопка «Зупинити». Робота йде у фоновому потоці.</summary>
+    sealed class JobDialog : Form
+    {
+        readonly TextBox log;
+        readonly ProgressBar bar;
+        readonly Label status;
+        readonly Button stopButton;
+        volatile bool cancel;
+        bool running;
+
+        public bool Cancelled { get { return cancel; } }
+
+        public JobDialog(Form owner, string title)
+        {
+            Text = title;
+            Icon = owner.Icon;
+            Font = owner.Font;
+            StartPosition = FormStartPosition.CenterParent;
+            Size = new Size(owner.Width * 3 / 5, owner.Height * 3 / 5);
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+
+            status = new Label { Dock = DockStyle.Top, Height = Font.Height * 2, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+            bar = new ProgressBar { Dock = DockStyle.Top, Height = Font.Height, Style = ProgressBarStyle.Marquee };
+            log = new TextBox
+            {
+                Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
+                Font = new Font("Consolas", 9f), BackColor = SystemColors.Window
+            };
+            stopButton = new Button { Text = "Зупинити", AutoSize = true, Anchor = AnchorStyles.Right };
+            stopButton.Click += (s, e) => { if (running) RequestCancel(); else Close(); };
+            var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Padding = new Padding(4) };
+            bottom.Controls.Add(stopButton);
+
+            Controls.Add(log);
+            Controls.Add(bar);
+            Controls.Add(status);
+            Controls.Add(bottom);
+            Padding = new Padding(8);
+
+            FormClosing += (s, e) => { if (running) { RequestCancel(); e.Cancel = true; } };
+        }
+
+        void RequestCancel()
+        {
+            cancel = true;
+            stopButton.Enabled = false;
+            stopButton.Text = "Зупиняю…";
+        }
+
+        /// <summary>Показує вікно модально і виконує job у фоновому потоці.</summary>
+        public void Run(Action<JobDialog> job)
+        {
+            running = true;
+            Shown += (s, e) =>
+            {
+                var t = new Thread(() =>
+                {
+                    try { job(this); }
+                    catch (Exception ex) { Log("ПОМИЛКА: " + ex.Message); }
+                    Ui(() =>
+                    {
+                        running = false;
+                        bar.Style = ProgressBarStyle.Continuous;
+                        if (!cancel) bar.Value = bar.Maximum;
+                        stopButton.Enabled = true;
+                        stopButton.Text = "Закрити";
+                    });
+                }) { IsBackground = true };
+                t.Start();
+            };
+            ShowDialog();
+        }
+
+        void Ui(Action a)
+        {
+            if (IsDisposed) return;
+            try { BeginInvoke(a); } catch (InvalidOperationException) { }
+        }
+
+        public void Log(string line) { Ui(() => log.AppendText(line + Environment.NewLine)); }
+
+        /// <summary>total ≤ 0 — прогрес невідомий (біжучий індикатор).</summary>
+        public void Progress(string text, long done, long total)
+        {
+            Ui(() =>
+            {
+                status.Text = text;
+                if (total <= 0) { bar.Style = ProgressBarStyle.Marquee; return; }
+                bar.Style = ProgressBarStyle.Continuous;
+                bar.Maximum = 1000;
+                bar.Value = (int)Math.Max(0, Math.Min(1000, done * 1000 / total));
+            });
+        }
+    }
+
     // ───────────────────────────── Головне вікно ─────────────────────────────
 
     sealed class MainForm : Form
@@ -1021,9 +1558,9 @@ namespace DiskUsage
         const string IconKeyDir = "<dir>", IconKeyFile = "<file>";
 
         // Колонки списку папок
-        const int ColName = 0, ColSize = 1, ColShare = 2, ColLogical = 3, ColFiles = 4, ColDirs = 5;
+        const int ColName = 0, ColSize = 1, ColShare = 2, ColLogical = 3, ColFiles = 4, ColDirs = 5, ColFrags = 6;
         // Колонки списку найбільших файлів
-        const int FColName = 0, FColSize = 1, FColModified = 2, FColLocation = 3;
+        const int FColName = 0, FColSize = 1, FColFrags = 2, FColModified = 3, FColLocation = 4;
 
         readonly string startPath;
         readonly float dpiScale;
@@ -1039,7 +1576,13 @@ namespace DiskUsage
         ToolStripStatusLabel statusLabel;
         ToolStripProgressBar progress;
         ContextMenuStrip ctx;
-        ToolStripMenuItem miOpen, miExplorer, miCopy, miDelete, miGo;
+        ToolStripMenuItem miOpen, miExplorer, miCopy, miDelete, miGo, miFragAnalyze, miDefrag;
+        ContextMenuStrip drivesCtx;
+        ToolStripMenuItem miDriveScan, miDriveAnalyze, miDriveOptimize;
+        readonly Dictionary<string, MediaInfo> driveMedia = new Dictionary<string, MediaInfo>(StringComparer.OrdinalIgnoreCase);
+        // Кількість фрагментів рахується ліниво — лише для рядків, які видно, і лише на локальних томах
+        readonly Dictionary<Node, int?> fragCache = new Dictionary<Node, int?>();
+        bool fragColumnActive;
         ImageList icons;
         readonly Dictionary<string, int> iconIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         System.Windows.Forms.Timer timer;
@@ -1075,7 +1618,7 @@ namespace DiskUsage
             timer = new System.Windows.Forms.Timer { Interval = 250 };
             timer.Tick += (s, e) => UpdateProgress();
 
-            Load += (s, e) => { split.SplitterDistance = (int)(split.Width * 0.5); };
+            Load += (s, e) => { split.SplitterDistance = (int)(split.Width * 0.58); };   // щоб усі колонки списку були видні
             Shown += (s, e) => { if (!string.IsNullOrEmpty(this.startPath)) StartScan(this.startPath); };
             FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; };
         }
@@ -1200,7 +1743,10 @@ namespace DiskUsage
             miExplorer = new ToolStripMenuItem("Показати в Провіднику", null, (s, e) => ShowInExplorer(ctxNode));
             miCopy = new ToolStripMenuItem("Копіювати шлях", null, (s, e) => { if (ctxNode != null) Clipboard.SetText(ctxNode.ShellPath); });
             miDelete = new ToolStripMenuItem("Видалити в кошик…", null, (s, e) => DeleteNode(ctxNode));
-            ctx.Items.AddRange(new ToolStripItem[] { miGo, miOpen, miExplorer, miCopy, new ToolStripSeparator(), miDelete });
+            miFragAnalyze = new ToolStripMenuItem("Аналіз фрагментації", null, (s, e) => AnalyzeFragmentation(ctxNode));
+            miDefrag = new ToolStripMenuItem("Дефрагментувати…", null, (s, e) => DefragNode(ctxNode));
+            ctx.Items.AddRange(new ToolStripItem[] { miGo, miOpen, miExplorer, miCopy, new ToolStripSeparator(),
+                                                     miFragAnalyze, miDefrag, new ToolStripSeparator(), miDelete });
             ctx.Opening += OnCtxOpening;
 
             // Вкладки
@@ -1228,6 +1774,7 @@ namespace DiskUsage
             drivesList.Columns.Add("Диск", Dpi(110));
             drivesList.Columns.Add("Мітка", Dpi(160));
             drivesList.Columns.Add("Тип / ФС", Dpi(130));
+            drivesList.Columns.Add("Носій", Dpi(110));
             drivesList.Columns.Add("Обсяг", Dpi(90), HorizontalAlignment.Right);
             drivesList.Columns.Add("Зайнято", Dpi(90), HorizontalAlignment.Right);
             drivesList.Columns.Add("Вільно", Dpi(90), HorizontalAlignment.Right);
@@ -1238,6 +1785,24 @@ namespace DiskUsage
                 if (d == null) return 0;
                 try { return d.TotalSize > 0 ? (double)Drives.Used(d) / d.TotalSize : 0; } catch { return 0; }
             }, f => f >= 0.9 ? Color.FromArgb(218, 59, 1) : f >= 0.75 ? Color.FromArgb(234, 157, 0) : Color.FromArgb(38, 120, 220));
+            drivesList.Columns.Add("Модель", Dpi(220));
+
+            drivesCtx = new ContextMenuStrip();
+            miDriveScan = new ToolStripMenuItem("Сканувати", null, (s, e) => ScanSelectedDrive());
+            miDriveAnalyze = new ToolStripMenuItem("Аналіз фрагментації (Windows)…", null, (s, e) => RunWindowsOptimizer(SelectedDriveRoot(), true));
+            miDriveOptimize = new ToolStripMenuItem("Оптимізувати диск…", null, (s, e) => RunWindowsOptimizer(SelectedDriveRoot(), false));
+            drivesCtx.Items.AddRange(new ToolStripItem[] { miDriveScan, new ToolStripSeparator(), miDriveAnalyze, miDriveOptimize });
+            drivesCtx.Opening += (s, e) =>
+            {
+                string root = SelectedDriveRoot();
+                if (root == null) { e.Cancel = true; return; }
+                MediaInfo media;
+                driveMedia.TryGetValue(root, out media);
+                bool local = media != null && media.Kind != MediaKind.Unknown && media.Kind != MediaKind.Virtual;
+                miDriveAnalyze.Enabled = miDriveOptimize.Enabled = local;
+                miDriveOptimize.Text = media != null && media.IsSolidState ? "Оптимізувати диск (TRIM для SSD)…" : "Оптимізувати диск (дефрагментація)…";
+            };
+            drivesList.ContextMenuStrip = drivesCtx;
             drivesList.DoubleClick += (s, e) => ScanSelectedDrive();
             drivesList.KeyDown += (s, e) =>
             {
@@ -1245,7 +1810,7 @@ namespace DiskUsage
                 else if (e.KeyCode == Keys.F5) LoadDrives();
             };
             tabDrives.Controls.Add(drivesList);
-            tabDrives.Controls.Add(MakeHint("Подвійний клік по диску — почати сканування.  F5 — оновити список."));
+            tabDrives.Controls.Add(MakeHint("Подвійний клік по диску — почати сканування.  Правий клік — аналіз фрагментації й оптимізація.  F5 — оновити список."));
         }
 
         void BuildFoldersTab()
@@ -1257,6 +1822,7 @@ namespace DiskUsage
             folderList.Columns.Add("Логічний", Dpi(80), HorizontalAlignment.Right);
             folderList.Columns.Add("Файлів", Dpi(80), HorizontalAlignment.Right);
             folderList.Columns.Add("Папок", Dpi(65), HorizontalAlignment.Right);
+            folderList.Columns.Add("Фрагментів", Dpi(80), HorizontalAlignment.Right);
             folderList.RetrieveVirtualItem += (s, e) => e.Item = MakeFolderItem(curItems[e.ItemIndex]);
             SetupShareBar(folderList, ColShare, it =>
             {
@@ -1299,6 +1865,7 @@ namespace DiskUsage
             filesList = new BufferedListView { VirtualMode = true, SmallImageList = icons, ContextMenuStrip = ctx };
             filesList.Columns.Add("Файл", Dpi(300));
             filesList.Columns.Add("На диску", Dpi(90), HorizontalAlignment.Right);
+            filesList.Columns.Add("Фрагментів", Dpi(80), HorizontalAlignment.Right);
             filesList.Columns.Add("Змінено", Dpi(130));
             filesList.Columns.Add("Розташування", Dpi(600));
             filesList.RetrieveVirtualItem += (s, e) =>
@@ -1306,6 +1873,7 @@ namespace DiskUsage
                 var n = topFiles[e.ItemIndex];
                 var it = new ListViewItem(n.Name, IconFor(n)) { Tag = n };
                 it.SubItems.Add(Display.Size(n.Size));
+                it.SubItems.Add(FragText(n));
                 it.SubItems.Add(n.Modified == DateTime.MinValue ? "" : n.Modified.ToString("yyyy-MM-dd HH:mm"));
                 it.SubItems.Add(n.Parent != null ? n.Parent.FullPath : "");
                 e.Item = it;
@@ -1313,6 +1881,7 @@ namespace DiskUsage
             filesList.ColumnClick += (s, e) =>
             {
                 filesSort.Click(e.Column, e.Column == FColName || e.Column == FColLocation);
+                if (e.Column == FColFrags) PrefetchFragments(topFiles);
                 filesSort.Apply(topFiles, FilesComparer);
                 filesList.ResetVirtual(topFiles.Length);
             };
@@ -1341,11 +1910,12 @@ namespace DiskUsage
             tabExt.Controls.Add(MakeHint("Статистика за весь останній скан; після видалень оновиться при пересканувані."));
         }
 
-        static Comparison<Node> FolderComparer(int column)
+        Comparison<Node> FolderComparer(int column)
         {
             switch (column)
             {
                 case ColName: return Node.ByName;
+                case ColFrags: return (a, b) => FragValue(a).CompareTo(FragValue(b));
                 case ColLogical: return (a, b) => a.Logical.CompareTo(b.Logical);
                 case ColFiles: return (a, b) => a.Files.CompareTo(b.Files);
                 case ColDirs: return (a, b) => a.Dirs.CompareTo(b.Dirs);
@@ -1353,11 +1923,12 @@ namespace DiskUsage
             }
         }
 
-        static Comparison<Node> FilesComparer(int column)
+        Comparison<Node> FilesComparer(int column)
         {
             switch (column)
             {
                 case FColName: return Node.ByName;
+                case FColFrags: return (a, b) => FragValue(a).CompareTo(FragValue(b));
                 case FColModified: return (a, b) => a.Modified.CompareTo(b.Modified);
                 case FColLocation:
                     return (a, b) => string.Compare(a.Parent.FullPath, b.Parent.FullPath, StringComparison.CurrentCultureIgnoreCase);
@@ -1404,7 +1975,239 @@ namespace DiskUsage
             it.SubItems.Add(Display.Size(n.Logical));
             it.SubItems.Add(n.IsDir || n.IsGroup ? Display.Num(n.Files) : "");
             it.SubItems.Add(n.IsDir ? Display.Num(n.Dirs) : "");
+            it.SubItems.Add(FragText(n));
             return it;
+        }
+
+        // ─── Фрагментація ───
+
+        int? Fragments(Node n)
+        {
+            if (!fragColumnActive || n.Kind != NodeKind.File) return null;
+            int? f;
+            if (!fragCache.TryGetValue(n, out f))
+            {
+                f = Storage.Fragments(n.FullPath);
+                fragCache[n] = f;
+            }
+            return f;
+        }
+
+        string FragText(Node n)
+        {
+            if (!fragColumnActive || n.Kind != NodeKind.File) return "";
+            int? f = Fragments(n);
+            return f.HasValue ? Display.Num(f.Value) : "?";
+        }
+
+        /// <summary>Для сортування: папки й невідомі значення — внизу.</summary>
+        int FragValue(Node n) { int? f = Fragments(n); return f.HasValue ? f.Value : -1; }
+
+        void PrefetchFragments(IEnumerable<Node> nodes)
+        {
+            if (!fragColumnActive) return;
+            Cursor = Cursors.WaitCursor;
+            try { foreach (var n in nodes) Fragments(n); }
+            finally { Cursor = Cursors.Default; }
+        }
+
+        void RefreshFragColumns()
+        {
+            fragCache.Clear();
+            folderList.Invalidate();
+            filesList.Invalidate();
+        }
+
+        string SelectedDriveRoot()
+        {
+            if (drivesList.SelectedItems.Count == 0) return null;
+            var d = drivesList.SelectedItems[0].Tag as DriveInfo;
+            return d == null ? null : d.RootDirectory.FullName;
+        }
+
+        bool EnsureAdmin(string action)
+        {
+            if (IsAdmin()) return true;
+            if (MessageBox.Show(this, action + " потребує прав адміністратора.\n\nПерезапустити програму як адміністратор?", Text,
+                                MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                RestartAsAdmin();
+            return false;
+        }
+
+        /// <summary>Вбудований оптимізатор Windows (defrag.exe) в окремому вікні консолі з підвищеними правами:
+        /// на HDD він дефрагментує, на SSD виконує TRIM. Окреме вікно — бо перехоплений вивід defrag губить українські літери.</summary>
+        void RunWindowsOptimizer(string root, bool analyzeOnly)
+        {
+            if (root == null) return;
+            MediaInfo media;
+            if (!driveMedia.TryGetValue(root, out media)) media = Storage.QueryMedia(root);
+            string drive = root.TrimEnd('\\');
+            string what;
+            if (analyzeOnly)
+                what = "Windows проаналізує фрагментацію диска " + drive + " (" + media.Label + ") і покаже звіт.";
+            else if (media.IsSolidState)
+                what = "Диск " + drive + " — " + media.Label + ". Windows виконає для нього TRIM (повідомить SSD, які блоки вільні), " +
+                       "а не дефрагментацію: SSD вона не пришвидшує, а лише зайво зношує.";
+            else
+                what = "Windows дефрагментує й оптимізує диск " + drive + " (" + media.Label + "). " +
+                       "Це може тривати від хвилин до кількох годин; комп'ютером тим часом можна користуватися.";
+            if (MessageBox.Show(this, what + "\n\nВідкриється окреме вікно з прогресом (Windows попросить підтвердити права адміністратора). " +
+                                      "Зупинити — Ctrl+C у тому вікні.\n\nПродовжити?",
+                                analyzeOnly ? "Аналіз фрагментації" : "Оптимізація диска", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+
+            string sysDir = IntPtr.Size == 4 && Environment.Is64BitOperatingSystem ? "Sysnative" : "System32";
+            string defrag = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), sysDir, "defrag.exe");
+            string args = drive + (analyzeOnly ? " /A /V" : " /O /U /V");
+            var psi = new ProcessStartInfo("cmd.exe", "/k \"\"" + defrag + "\" " + args + "\"") { UseShellExecute = true, Verb = "runas" };
+            try { Process.Start(psi); statusLabel.Text = "Запущено оптимізатор Windows: defrag " + args; }
+            catch (Win32Exception) { /* користувач відхилив UAC */ }
+        }
+
+        void AnalyzeFragmentation(Node n)
+        {
+            if (n == null || n.IsGroup) return;
+            string path = n.FullPath;
+            if (!n.IsDir)
+            {
+                int? f = Storage.Fragments(path);
+                fragCache[n] = f;
+                folderList.Invalidate(); filesList.Invalidate();
+                MessageBox.Show(this, path + "\n\n" + (f == null ? "Не вдалося прочитати розміщення файлу (немає доступу або файлова система цього не підтримує)."
+                                                       : f.Value <= 1 ? "Файл не фрагментований" + (f.Value == 0 ? " (порожній або зберігається всередині MFT)." : ".")
+                                                       : "Файл складається з " + Display.Num(f.Value) + " фрагментів."),
+                                "Аналіз фрагментації", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var media = Storage.QueryMedia(path);
+            new JobDialog(this, "Аналіз фрагментації — " + path).Run(d =>
+            {
+                d.Log("Папка: " + path);
+                d.Log("Носій: " + media.Label + (media.Model.Length > 0 ? " (" + media.Model + ")" : ""));
+                if (media.IsSolidState) d.Log("Це SSD: фрагментація на ньому майже не впливає на швидкість, дефрагментація не потрібна.");
+                d.Log("");
+                long files = 0, fragmented = 0, extra = 0, unreadable = 0;
+                var worst = new List<KeyValuePair<string, int>>();
+                Comparison<KeyValuePair<string, int>> byFragmentsDesc = (a, b) => b.Value.CompareTo(a.Value);
+                Storage.WalkFiles(path, (file, entry) =>
+                {
+                    files++;
+                    int? f = Storage.Fragments(file);
+                    if (f == null) unreadable++;
+                    else if (f.Value > 1)
+                    {
+                        fragmented++;
+                        extra += f.Value - 1;
+                        worst.Add(new KeyValuePair<string, int>(file, f.Value));
+                        if (worst.Count > 1000) { worst.Sort(byFragmentsDesc); worst.RemoveRange(100, worst.Count - 100); }
+                    }
+                    if (files % 250 == 0) d.Progress("Перевірено файлів: " + Display.Num(files) + ", фрагментованих: " + Display.Num(fragmented) + "   " + file, 0, 0);
+                }, () => d.Cancelled);
+
+                d.Progress(d.Cancelled ? "Зупинено — результат неповний" : "Готово", 1, 1);
+                d.Log("Файлів перевірено: " + Display.Num(files) + (d.Cancelled ? " (зупинено, результат неповний)" : ""));
+                d.Log("Фрагментованих: " + Display.Num(fragmented) + (files > 0 ? " (" + Display.Pct((double)fragmented / files) + ")" : "") +
+                      ", зайвих фрагментів: " + Display.Num(extra));
+                if (unreadable > 0) d.Log("Не вдалося прочитати: " + Display.Num(unreadable) + " (немає доступу)");
+                if (worst.Count > 0)
+                {
+                    worst.Sort(byFragmentsDesc);
+                    d.Log("");
+                    d.Log("Найбільш фрагментовані:");
+                    foreach (var w in worst.Take(30)) d.Log(string.Format("{0,8}  {1}", Display.Num(w.Value), w.Key));
+                }
+            });
+        }
+
+        void DefragNode(Node n)
+        {
+            if (n == null || n.IsGroup || scanning) return;
+            string path = n.FullPath;
+            string fs = Storage.FileSystemName(path);
+            if (!string.Equals(fs, "NTFS", StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(this, "Вибіркова дефрагментація працює лише на NTFS, а тут " + (fs.Length > 0 ? fs : "невідома файлова система") + ".",
+                                Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            var media = Storage.QueryMedia(path);
+            if (media.IsSolidState)
+            {
+                MessageBox.Show(this, "Цей диск — " + media.Label + ". SSD не потребує дефрагментації: швидкість від неї не зростає, " +
+                                      "а зайві записи зношують накопичувач.\n\nДля SSD скористайтеся вкладкою «Диски» → правий клік → «Оптимізувати диск» (TRIM).",
+                                Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!EnsureAdmin("Дефрагментація")) return;
+
+            long clusterSize; double freeShare;
+            bool haveSpace = Storage.ClusterInfo(path, out clusterSize, out freeShare);
+            string notes = "";
+            if (media.Kind == MediaKind.Unknown) notes += "\n\n⚠ Не вдалося визначити тип носія. Якщо це SSD — дефрагментація йому не потрібна.";
+            if (haveSpace && freeShare < 0.1) notes += "\n\n⚠ Вільно лише " + Display.Pct(freeShare) + " тому — для великих файлів може не знайтися суцільного місця.";
+            if (MessageBox.Show(this, "Дефрагментувати " + (n.IsDir ? "усі файли в папці" : "файл") + "?\n\n" + path + "\n\nНосій: " + media.Label +
+                                      "\n\nФайли переносяться штатним механізмом NTFS: вміст не змінюється, а якщо перенести не вдасться — файл лишиться як був. " +
+                                      "Зайняті системою файли буде пропущено." + notes,
+                                "Дефрагментація", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+
+            new JobDialog(this, "Дефрагментація — " + path).Run(d =>
+            {
+                // 1. Знаходимо фрагментовані файли
+                var todo = new List<string>();
+                long files = 0;
+                if (n.IsDir)
+                {
+                    Storage.WalkFiles(path, (file, entry) =>
+                    {
+                        files++;
+                        int? f = Storage.Fragments(file);
+                        if (f > 1) todo.Add(file);
+                        if (files % 250 == 0) d.Progress("Пошук фрагментованих файлів: перевірено " + Display.Num(files) + ", знайдено " + Display.Num(todo.Count), 0, 0);
+                    }, () => d.Cancelled);
+                }
+                else
+                {
+                    files = 1;
+                    int? f = Storage.Fragments(path);
+                    if (f > 1) todo.Add(path);
+                }
+                d.Log("Перевірено файлів: " + Display.Num(files) + ", фрагментованих: " + Display.Num(todo.Count));
+                if (d.Cancelled) { d.Log("Зупинено."); d.Progress("Зупинено", 0, 1); return; }
+                if (todo.Count == 0) { d.Log("Дефрагментувати нічого."); d.Progress("Готово — фрагментованих файлів немає", 1, 1); return; }
+
+                // 2. Переносимо кожен у суцільну вільну ділянку
+                d.Log("Читаю карту вільного місця тому…");
+                int ok = 0, already = 0, skipped = 0, failed = 0;
+                long before = 0, after = 0;
+                using (var defrag = new Defragmenter(path))
+                {
+                    for (int i = 0; i < todo.Count && !d.Cancelled; i++)
+                    {
+                        d.Progress("[" + (i + 1) + "/" + todo.Count + "] " + todo[i], i, todo.Count);
+                        var r = defrag.DefragFile(todo[i], () => d.Cancelled);
+                        before += r.Before; after += r.After;
+                        switch (r.Outcome)
+                        {
+                            case DefragOutcome.Defragmented:
+                                ok++;
+                                d.Log(string.Format("✓ {0} → {1}  {2}", r.Before, r.After, r.Path));
+                                break;
+                            case DefragOutcome.AlreadyContiguous: already++; break;
+                            case DefragOutcome.Skipped: skipped++; d.Log("– пропущено (" + r.Note + "): " + r.Path); break;
+                            case DefragOutcome.Failed: failed++; d.Log("✗ " + r.Note + ": " + r.Path); break;
+                            case DefragOutcome.Cancelled: d.Log("■ зупинено посеред файлу (" + r.Before + " → " + r.After + "): " + r.Path); break;
+                        }
+                    }
+                }
+                d.Log("");
+                d.Log((d.Cancelled ? "Зупинено. " : "Готово. ") + "Дефрагментовано: " + ok + ", пропущено: " + skipped + ", помилок: " + failed +
+                      (already > 0 ? ", вже суцільні: " + already : ""));
+                d.Log("Фрагментів у цих файлах: було " + Display.Num(before) + " → стало " + Display.Num(after));
+                d.Progress(d.Cancelled ? "Зупинено" : "Готово", 1, 1);
+            });
+            RefreshFragColumns();
         }
 
         // ─── Диски ───
@@ -1422,10 +2225,15 @@ namespace DiskUsage
                     var it = new ListViewItem(root, ic) { Tag = d };
                     it.SubItems.Add(d.VolumeLabel);
                     it.SubItems.Add(Drives.TypeName(d.DriveType) + " / " + d.DriveFormat);
+                    // Тип носія питаємо лише в локальних дисків: мережеві не відповідають, а запит до них може зависнути
+                    var media = d.DriveType == DriveType.Network || d.DriveType == DriveType.CDRom ? new MediaInfo() : Storage.QueryMedia(root);
+                    driveMedia[root] = media;
+                    it.SubItems.Add(d.DriveType == DriveType.Network ? "—" : media.Label);
                     it.SubItems.Add(Display.Size(d.TotalSize));
                     it.SubItems.Add(Display.Size(Drives.Used(d)));
                     it.SubItems.Add(Display.Size(d.TotalFreeSpace));
                     it.SubItems.Add("");
+                    it.SubItems.Add(media.Model);
                     drivesList.Items.Add(it);
                 }
                 catch { }
@@ -1534,6 +2342,9 @@ namespace DiskUsage
 
             rootNode = root;
             recycledBytes = 0;
+            // Фрагменти рахуємо лише на локальних томах: на мережевих це повільно і зазвичай недоступно
+            fragColumnActive = !root.Name.StartsWith(@"\\") && Native.IsOnFixedVolume(root.Name);
+            fragCache.Clear();
             SetScanningUi(false);
             RefreshDriveUsed();
 
@@ -1708,6 +2519,8 @@ namespace DiskUsage
             miGo.Text = ctxNode.IsDir ? "Перейти в цю папку" : "Перейти до файлу в дереві";
             miOpen.Enabled = !ctxNode.IsGroup;
             miDelete.Enabled = !ctxNode.IsGroup && ctxNode.Parent != null && !scanning;
+            miFragAnalyze.Enabled = !ctxNode.IsGroup && !scanning;
+            miDefrag.Enabled = !ctxNode.IsGroup && !scanning;
         }
 
         /// <summary>Провідник і кошик не працюють зі шляхами довше MAX_PATH — попереджаємо замість тихої помилки.</summary>
