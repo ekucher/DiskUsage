@@ -467,6 +467,10 @@ namespace DiskUsage
             var removed = new HashSet<Node>(nodes);
             var touched = new HashSet<Node>();
             var emptyGroups = new List<Node>();
+            Node show = current;
+            // Замок treeLock: фоновий потік може саме серіалізувати це дерево у знімок
+            lock (treeLock)
+            {
             foreach (var byParent in nodes.Distinct().GroupBy(n => n.Parent))
             {
                 Node parent = byParent.Key;
@@ -496,7 +500,6 @@ namespace DiskUsage
             }
             foreach (var a in touched) if (a.Children != null) Array.Sort(a.Children, Node.BySizeDesc);
 
-            Node show = current;
             if (show != null)
                 foreach (var n in nodes)
                     if (show.IsUnder(n)) { show = n.Parent; break; }
@@ -505,6 +508,7 @@ namespace DiskUsage
                 grp.Files = Math.Max(0, grp.Files);
                 grp.Detach();
                 if (show == grp) show = grp.Parent;
+            }
             }
             RefreshDriveUsed();
             allTopFiles = allTopFiles.Where(f => !removed.Contains(f)).ToArray();

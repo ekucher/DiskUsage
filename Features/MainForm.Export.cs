@@ -63,8 +63,9 @@ namespace DiskUsage
                 file = dlg.FileName;
             }
 
-            // Фоновий потік працює з копіями: живе дерево й списки змінюють видалення й переміщення
-            Node tree = kind == ExportKind.Html || kind == ExportKind.TreeCsv ? CloneTree(rootNode, null) : null;
+            // Фоновий потік працює з копіями: живе дерево й списки змінюють видалення й переміщення.
+            // Копію дерева робить сам фоновий потік під treeLock, щоб не блокувати вікно на великих деревах.
+            Node live = kind == ExportKind.Html || kind == ExportKind.TreeCsv ? rootNode : null;
             Node[] files = kind == ExportKind.FilesCsv ? topFiles.ToArray() : kind == ExportKind.Html ? allTopFiles.ToArray() : null;
             var exts = extRows.ToList();
             DateTime scanned = scanTime;
@@ -78,6 +79,8 @@ namespace DiskUsage
                 string error = null;
                 try
                 {
+                    Node tree = null;
+                    if (live != null) lock (treeLock) tree = CloneTree(live, null);
                     switch (kind)
                     {
                         case ExportKind.Html: ReportExport.Html(tree, files, exts, scanned, ExportHtmlDepth, ExportHtmlTop, file); break;
