@@ -195,6 +195,7 @@ namespace DiskUsage
         public const uint TAG_MOUNT_POINT = 0xA0000003;
         public const uint TAG_SYMLINK = 0xA000000C;
 
+        public const long FILE_INVALID_FILE_ID = -1;
         public const int ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3, ERROR_ACCESS_DENIED = 5, ERROR_NO_MORE_FILES = 18;
         // Коди, якими ФС кажуть «цей клас інформації не підтримую»
         const int ERROR_INVALID_FUNCTION = 1, ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87, ERROR_INVALID_LEVEL = 124;
@@ -394,6 +395,7 @@ namespace DiskUsage
             public string lpszProgressTitle;
         }
 
+        /// <summary>Те саме, що SHFILEOPSTRUCT, але з упаковкою x86. Поля мають збігатися з SHFILEOPSTRUCT.</summary>
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
         struct SHFILEOPSTRUCT32
         {
@@ -413,19 +415,71 @@ namespace DiskUsage
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
         static extern int SHFileOperation32(ref SHFILEOPSTRUCT32 op);
 
-        /// <summary>SHFileOperation повертає не лише коди Win32, а й власні DE_* (0x71–0x88 тощо) — пояснюємо їх людською мовою.</summary>
+        // Власні коди SHFileOperation (DE_*). За документацією вони мають пріоритет над однаковими кодами Win32.
+        // 0x77, 0x7B, 0x7F у цей діапазон не входять — це звичайні коди Win32 (напр. 0x7B = ERROR_INVALID_NAME).
+        const int DE_ERRORONDEST = 0x10000;
+        static readonly Dictionary<int, string> ShellErrors = new Dictionary<int, string>
+        {
+            { 0x71, "джерело і призначення — той самий файл" },
+            { 0x72, "кілька джерел, одне призначення" },
+            { 0x73, "різні папки" },
+            { 0x74, "не можна обробити корінь диска" },
+            { 0x75, "операцію скасовано" },
+            { 0x76, "призначення всередині джерела" },
+            { 0x78, "немає доступу" },
+            { 0x79, "шлях задовгий" },
+            { 0x7A, "забагато призначень" },
+            { 0x7C, "неправильний шлях або файл не знайдено" },
+            { 0x7D, "джерело і призначення в одному дереві" },
+            { 0x7E, "призначення — файл, а не папка" },
+            { 0x80, "призначення — папка, а не файл" },
+            { 0x81, "ім'я задовге" },
+            { 0x82, "призначення — CD-ROM" },
+            { 0x83, "призначення — DVD" },
+            { 0x84, "призначення — записуваний CD" },
+            { 0x85, "файл завеликий для призначення" },
+            { 0x86, "джерело — CD-ROM" },
+            { 0x87, "джерело — DVD" },
+            { 0x88, "джерело — записуваний CD" },
+            { 0xB7, "максимальна кількість спроб" },
+            { 0x402, "невідома помилка шляху" },
+        };
+
+        /// <summary>Пояснює код SHFileOperation людською мовою: спершу як DE_*, інакше як код Win32.</summary>
         public static string DescribeShellError(int rc)
         {
-            switch (rc)
+            if (rc == 0) return "оболонка повідомила про успіх, але об'єкт лишився на місці";
+            string hex = " (0x" + rc.ToString("X") + ")";
+            int code = rc & ~DE_ERRORONDEST;
+            string text;
+            if (ShellErrors.TryGetValue(code, out text))
+                return ((rc & DE_ERRORONDEST) != 0 ? "помилка на стороні призначення: " : "") + text + hex;
+            return new Win32Exception(rc).Message + hex;
+        }
+
+        // ── Кошик ──
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHQueryRecycleBinW")]
+        static extern int SHQueryRecycleBin(string rootPath, IntPtr info);
+
+        /// <summary>Скільки об'єктів у кошику диска, на якому лежить path; -1 — невідомо.</summary>
+        public static long RecycleBinItemCount(string path)
+        {
+            // SHQUERYRBINFO { DWORD cbSize; __int64 i64Size; __int64 i64NumItems; } — на x86 упакована по 1 байту,
+            // на x64 по 8, тому читаємо поля за зміщенням вручну, а не через дві версії структури.
+            int first = IntPtr.Size == 8 ? 8 : 4;
+            int size = first + 16;
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
             {
-                case 0x78: return "немає доступу (0x78)";
-                case 0x7C: return "неправильний шлях або файл не знайдено (0x7C)";
-                case 0x79: return "шлях задовгий (0x79)";
-                case 0x75: return "операцію скасовано (0x75)";
-                case 0x402: return "невідома помилка шляху (0x402)";
+                for (int i = 0; i < size; i++) Marshal.WriteByte(buf, i, 0);
+                Marshal.WriteInt32(buf, 0, size);
+                string root = Path.GetPathRoot(path);
+                if (string.IsNullOrEmpty(root) || SHQueryRecycleBin(root, buf) != 0) return -1;
+                return Marshal.ReadInt64(buf, first + 8);
             }
-            if (rc >= 0x71 && rc <= 0x88) return "помилка оболонки 0x" + rc.ToString("X");
-            return new Win32Exception(rc).Message + " (код " + rc + ")";
+            catch { return -1; }
+            finally { Marshal.FreeHGlobal(buf); }
         }
 
         const uint FO_DELETE = 3;
@@ -490,9 +544,9 @@ namespace DiskUsage
 
         bool FirstSighting(long fileId)
         {
-            // 0 — ФС не дає FileId; -1 (FILE_INVALID_FILE_ID) — 128-бітний ID ReFS/Dev Drive не вміщується в 64 біти.
+            // 0 — ФС не дає FileId; FILE_INVALID_FILE_ID — 128-бітний ID ReFS/Dev Drive не вміщується в 64 біти.
             // В обох випадках дедуплікувати нема за чим, інакше всі файли злилися б в один.
-            if (fileId == 0 || fileId == -1) return true;
+            if (fileId == 0 || fileId == Native.FILE_INVALID_FILE_ID) return true;
             var set = seenIds[(int)(fileId & (SeenIdShards - 1))];
             lock (set) return set.Add(fileId);
         }
@@ -1663,7 +1717,7 @@ namespace DiskUsage
                                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
 
-            long usedBefore = driveUsed;
+            long binBefore = recyclable ? Native.RecycleBinItemCount(path) : -1;
             bool aborted;
             int rc = Native.MoveToRecycleBin(Handle, path, out aborted);
             bool stillExists = File.Exists(path) || Directory.Exists(path);
@@ -1676,16 +1730,23 @@ namespace DiskUsage
                 return;
             }
 
+            // Чи справді об'єкт у кошику, видно з кількості об'єктів у кошику диска. Оболонка могла видалити
+            // назавжди (кошик вимкнено, об'єкт завеликий) — тоді його місце звільнилось і в кошик не рахуємо.
+            // Якщо кошик запитати не вдалося, лишається припущення за типом диска.
+            bool inRecycleBin = recyclable;
+            if (binBefore >= 0)
+            {
+                long binAfter = Native.RecycleBinItemCount(path);
+                if (binAfter >= 0) inRecycleBin = binAfter > binBefore;
+            }
+
             n.Detach();
             RefreshDriveUsed();
-            // У кошику лишилося те, що не звільнилося на диску. Якщо оболонка видалила назавжди
-            // (кошик вимкнено або завеликий файл), місце звільнилось і в кошик нічого не додаємо.
-            if (usedBefore >= 0 && driveUsed >= 0)
-                recycledBytes += Math.Max(0, Math.Min(n.Size, n.Size - (usedBefore - driveUsed)));
+            if (inRecycleBin) recycledBytes += n.Size;
             topFiles = topFiles.Where(f => !f.IsUnder(n)).ToArray();
             filesList.ResetVirtual(topFiles.Length);
             ShowNode(current != null && current.IsUnder(n) ? n.Parent : current);
-            statusLabel.Text = (recyclable ? "У кошик: " : "Видалено назавжди: ") + path + " (" + Display.Size(n.Size) + ")";
+            statusLabel.Text = (inRecycleBin ? "У кошик: " : "Видалено назавжди: ") + path + " (" + Display.Size(n.Size) + ")";
         }
 
         static bool IsAdmin()
