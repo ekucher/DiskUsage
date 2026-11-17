@@ -71,8 +71,8 @@ namespace DiskUsage
         public long Logical;       // логічний розмір (EndOfFile)
         public long Files;
         public long Dirs;
-        public DateTime Modified;
-        public Node[] Children;    // відсортовані за Size (спадання)
+        public DateTime Modified;  // файл — дата зміни; папка й група — середня, зважена за розміром; MinValue — невідомо
+        public Node[] Children;    // відсортовані за Size (спадання); у групи дрібних файлів — null, поки її не розгорнули
 
         public bool IsDir { get { return Kind == NodeKind.Dir; } }
         public bool IsGroup { get { return Kind == NodeKind.SmallFilesGroup; } }
@@ -507,29 +507,53 @@ namespace DiskUsage
             finally { Marshal.FreeHGlobal(buf); }
         }
 
-        const uint FO_DELETE = 3;
-        const ushort FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_WANTNUKEWARNING = 0x4000;
+        const uint FO_MOVE = 1, FO_DELETE = 3;
+        const ushort FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_NOCONFIRMMKDIR = 0x200, FOF_WANTNUKEWARNING = 0x4000;
 
         /// <summary>Видаляє в кошик. Якщо об'єкт не може потрапити в кошик, оболонка спершу
         /// попередить про безповоротне видалення (FOF_WANTNUKEWARNING).</summary>
         public static int MoveToRecycleBin(IntPtr owner, string path, out bool aborted)
         {
-            string from = path + "\0";   // список має закінчуватися двома нулями
-            const ushort flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
+            return ShellOperation(owner, FO_DELETE, path, null, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING, out aborted);
+        }
+
+        /// <summary>Переміщує файл або папку в папку targetDir з вікном прогресу оболонки.
+        /// Якщо там уже є об'єкт з таким ім'ям, оболонка сама спитає, що робити.</summary>
+        public static int MoveToFolder(IntPtr owner, string path, string targetDir, out bool aborted)
+        {
+            return ShellOperation(owner, FO_MOVE, path, targetDir, FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR, out aborted);
+        }
+
+        static int ShellOperation(IntPtr owner, uint func, string path, string target, ushort flags, out bool aborted)
+        {
+            string from = path + "\0";   // списки мають закінчуватися двома нулями
+            string to = target == null ? null : target + "\0";
             int rc;
             if (IntPtr.Size == 8)
             {
-                var op = new SHFILEOPSTRUCT { hwnd = owner, wFunc = FO_DELETE, pFrom = from, fFlags = flags };
+                var op = new SHFILEOPSTRUCT { hwnd = owner, wFunc = func, pFrom = from, pTo = to, fFlags = flags };
                 rc = SHFileOperation(ref op);
                 aborted = op.fAnyOperationsAborted;
             }
             else
             {
-                var op = new SHFILEOPSTRUCT32 { hwnd = owner, wFunc = FO_DELETE, pFrom = from, fFlags = flags };
+                var op = new SHFILEOPSTRUCT32 { hwnd = owner, wFunc = func, pFrom = from, pTo = to, fFlags = flags };
                 rc = SHFileOperation32(ref op);
                 aborted = op.fAnyOperationsAborted;
             }
             return rc;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetDiskFreeSpaceExW(string directory, out long freeForCaller, out long total, out long totalFree);
+
+        /// <summary>Скільки місця доступно поточному користувачеві на томі, де лежить папка (з урахуванням квот); null — невідомо.
+        /// Працює і для дисків, змонтованих у папку, і для мережевих шляхів.</summary>
+        public static long? FreeBytes(string directory)
+        {
+            long free, total, totalFree;
+            string dir = directory.EndsWith("\\") ? directory : directory + "\\";
+            return GetDiskFreeSpaceExW(dir, out free, out total, out totalFree) ? free : (long?)null;
         }
     }
 
@@ -558,6 +582,26 @@ namespace DiskUsage
             int dot = name.LastIndexOf('.');
             if (dot <= 0 || dot == name.Length - 1) return "";
             return name.Substring(dot).ToLowerInvariant();
+        }
+
+        public static string SmallFilesGroupName(long count)
+        {
+            return "[" + Display.Num(count) + " дрібних файлів < " + Display.Size(BigFileThreshold) + "]";
+        }
+
+        const long MaxFileTime = 2650467743999999999L;   // DateTime.MaxValue у форматі FILETIME
+
+        /// <summary>FILETIME (UTC) → місцевий час; DateTime.MinValue — дата невідома або некоректна.</summary>
+        public static DateTime FileTimeToLocal(long fileTime)
+        {
+            if (fileTime <= 0 || fileTime > MaxFileTime) return DateTime.MinValue;
+            try { return DateTime.FromFileTime(fileTime); } catch { return DateTime.MinValue; }
+        }
+
+        /// <summary>Середня дата зміни, зважена за розміром (сума розмір×FILETIME / сума розмірів).</summary>
+        static DateTime WeightedAge(double weightedSum, double weight)
+        {
+            return weight > 0 ? FileTimeToLocal((long)(weightedSum / weight)) : DateTime.MinValue;
         }
 
         public Node Scan(string root)
@@ -605,6 +649,8 @@ namespace DiskUsage
             long filesSize = 0, filesLogical = 0, fileCount = 0, smallSize = 0, smallLogical = 0, smallCount = 0;
             bool incomplete = false;
             long unread = err != 0 ? 1 : 0;
+            // Вік папки й групи дрібних файлів — середня дата зміни, зважена за розміром (для карти «за віком»)
+            double ageSum = 0, ageWeight = 0, smallAgeSum = 0, smallAgeWeight = 0;
 
             foreach (var e in entries)
             {
@@ -639,11 +685,13 @@ namespace DiskUsage
                 Interlocked.Add(ref st.Size, size);
                 Interlocked.Increment(ref st.Count);
 
+                bool dated = size > 0 && e.LastWrite > 0 && e.LastWrite <= MaxFileTime;
+                if (dated) { ageSum += (double)size * e.LastWrite; ageWeight += size; }
+
                 if (size >= BigFileThreshold)
                 {
-                    DateTime mod;
-                    try { mod = DateTime.FromFileTime(e.LastWrite); } catch { mod = DateTime.MinValue; }
-                    var f = new Node { Name = e.Name, Parent = dir, Kind = NodeKind.File, Size = size, Logical = logical, Files = 1, Modified = mod };
+                    var f = new Node { Name = e.Name, Parent = dir, Kind = NodeKind.File, Size = size, Logical = logical, Files = 1,
+                                       Modified = FileTimeToLocal(e.LastWrite) };
                     kids.Add(f);
                     lock (BigFiles) BigFiles.Add(f);
                 }
@@ -652,6 +700,7 @@ namespace DiskUsage
                     smallSize += size;
                     smallLogical += logical;
                     smallCount++;
+                    if (dated) { smallAgeSum += (double)size * e.LastWrite; smallAgeWeight += size; }
                 }
             }
 
@@ -679,17 +728,20 @@ namespace DiskUsage
                 if (d.Incomplete) incomplete = true;
                 unread += d.UnreadDirs;
                 total += d.Size; logicalTotal += d.Logical; files += d.Files; dirs += d.Dirs;
+                if (d.Modified != DateTime.MinValue && d.Size > 0) { ageSum += (double)d.Size * d.Modified.ToFileTime(); ageWeight += d.Size; }
             }
             dir.Size = total; dir.Logical = logicalTotal; dir.Files = files; dir.Dirs = dirs;
             dir.Incomplete = incomplete;
             dir.UnreadDirs = unread;
+            dir.Modified = WeightedAge(ageSum, ageWeight);
 
             kids.AddRange(subdirs);
             if (smallCount > 0)
                 kids.Add(new Node
                 {
-                    Name = "[" + Display.Num(smallCount) + " дрібних файлів < " + Display.Size(BigFileThreshold) + "]",
-                    Parent = dir, Kind = NodeKind.SmallFilesGroup, Size = smallSize, Logical = smallLogical, Files = smallCount
+                    Name = SmallFilesGroupName(smallCount),
+                    Parent = dir, Kind = NodeKind.SmallFilesGroup, Size = smallSize, Logical = smallLogical, Files = smallCount,
+                    Modified = WeightedAge(smallAgeSum, smallAgeWeight)
                 });
             kids.Sort(Node.BySizeDesc);
             dir.Children = kids.ToArray();
@@ -743,9 +795,149 @@ namespace DiskUsage
 
     // ───────────────────────────── Treemap ─────────────────────────────
 
+    enum TreemapColorMode { Folders, FileType, Age }
+
+    /// <summary>Категорії файлів за розширенням для карти «за типом файлу».</summary>
+    static class FileTypes
+    {
+        public const int Other = 8;
+        public static readonly string[] Names =
+            { "відео", "зображення", "аудіо", "архіви й образи", "документи", "програми й бібліотеки", "код", "системні", "інше" };
+        public static readonly Color[] Colors =
+        {
+            Color.FromArgb(219, 68, 55), Color.FromArgb(244, 180, 0), Color.FromArgb(171, 71, 188),
+            Color.FromArgb(141, 110, 99), Color.FromArgb(66, 133, 244), Color.FromArgb(15, 157, 88),
+            Color.FromArgb(0, 172, 193), Color.FromArgb(92, 107, 192), Color.FromArgb(240, 98, 146)
+        };
+
+        static readonly string[] Extensions =
+        {
+            ".mp4 .mkv .avi .mov .wmv .flv .webm .m4v .mpg .mpeg .m2ts .mts .ts .3gp .vob .ogv",
+            ".jpg .jpeg .png .gif .bmp .tif .tiff .webp .heic .heif .raw .cr2 .cr3 .nef .arw .dng .psd .svg .ico .xcf .avif",
+            ".mp3 .wav .flac .aac .ogg .m4a .wma .opus .aiff .ape .mid",
+            ".zip .rar .7z .tar .gz .tgz .bz2 .xz .zst .cab .iso .img .vhd .vhdx .vmdk .vdi .qcow2 .wim .esd .dmg",
+            ".pdf .doc .docx .xls .xlsx .ppt .pptx .odt .ods .odp .rtf .txt .csv .epub .djvu .fb2 .one .pst .ost",
+            ".exe .dll .msi .msp .msu .appx .msix .appxbundle .msixbundle .ocx .so .jar .apk .mui .efi .com .scr .cpl .node .pyd .lib .pdb .winmd",
+            ".cs .c .cpp .h .hpp .py .js .java .go .rs .php .rb .html .htm .css .json .xml .yml .yaml .sql .sh .ps1 .psm1 .bat .cmd .obj .pch .ipch .ilk .class .map",
+            ".sys .log .tmp .etl .evtx .dat .db .sqlite .ldf .mdf .bak .pf .cat .manifest .mum .regtrans-ms .blf .edb .chk .dmp .mdmp .vhdmp .bin .cache"
+        };
+
+        static readonly Dictionary<string, int> map = BuildMap();
+
+        static Dictionary<string, int> BuildMap()
+        {
+            var m = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < Extensions.Length; i++)
+                foreach (var ext in Extensions[i].Split(' '))
+                    if (!m.ContainsKey(ext)) m.Add(ext, i);
+            return m;
+        }
+
+        public static int Of(string fileName)
+        {
+            int c;
+            return map.TryGetValue(Scanner.ExtOf(fileName), out c) ? c : Other;
+        }
+    }
+
+    /// <summary>Шкала кольорів за віком (від дати зміни до сьогодні): зелений — нове, далі жовтий, помаранчевий, червоний, фіолетовий — дуже старе.</summary>
+    static class AgeScale
+    {
+        static readonly double[] Days = { 0, 30, 182, 365, 1095, 3650 };
+        static readonly Color[] Stops =
+        {
+            Color.FromArgb(46, 160, 67), Color.FromArgb(139, 195, 74), Color.FromArgb(251, 192, 45),
+            Color.FromArgb(245, 124, 0), Color.FromArgb(211, 47, 47), Color.FromArgb(106, 27, 154)
+        };
+        public static readonly string[] Labels = { "сьогодні", "1 міс.", "6 міс.", "1 рік", "3 роки", "10+ років" };
+
+        public static Color StopColor(int i) { return Stops[i]; }
+
+        public static Color For(DateTime modified, DateTime now)
+        {
+            double days = Math.Max(0, (now - modified).TotalDays);
+            for (int i = 1; i < Days.Length; i++)
+            {
+                if (days > Days[i]) continue;
+                double t = (days - Days[i - 1]) / (Days[i] - Days[i - 1]);
+                var a = Stops[i - 1]; var b = Stops[i];
+                return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+            }
+            return Stops[Stops.Length - 1];
+        }
+    }
+
+    /// <summary>Легенда карти: кольорові квадратики з підписами, переноситься на кілька рядків за шириною.</summary>
+    sealed class ColorLegend : Control
+    {
+        List<KeyValuePair<string, Color>> items = new List<KeyValuePair<string, Color>>();
+        string note = "";
+
+        public ColorLegend()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        }
+
+        public void SetItems(IEnumerable<KeyValuePair<string, Color>> legendItems, string legendNote)
+        {
+            items = legendItems.ToList();
+            note = legendNote ?? "";
+            UpdateHeight();
+            Invalidate();
+        }
+
+        protected override void OnResize(EventArgs e) { base.OnResize(e); UpdateHeight(); }
+        protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); UpdateHeight(); Invalidate(); }
+
+        int Pad { get { return Font.Height / 3; } }
+
+        /// <summary>Розкладає елементи по рядках; draw = null — лише рахує висоту.</summary>
+        int Arrange(Graphics draw)
+        {
+            int lineH = Font.Height + Pad, sw = Font.Height - Pad, x = Pad, y = Pad / 2, width = Math.Max(Width, 50);
+            var flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter;
+            foreach (var it in items)
+            {
+                int w = sw + Pad + TextRenderer.MeasureText(it.Key, Font, Size.Empty, flags).Width + Pad * 2;
+                if (x > Pad && x + w > width) { x = Pad; y += lineH; }
+                if (draw != null)
+                {
+                    var box = new Rectangle(x, y + (lineH - sw) / 2, sw, sw);
+                    using (var b = new SolidBrush(it.Value)) draw.FillRectangle(b, box);
+                    draw.DrawRectangle(Pens.DimGray, box);
+                    TextRenderer.DrawText(draw, it.Key, Font, new Rectangle(x + sw + Pad, y, w, lineH), ForeColor, flags);
+                }
+                x += w;
+            }
+            if (note.Length > 0)
+            {
+                int w = TextRenderer.MeasureText(note, Font, Size.Empty, flags).Width + Pad;
+                if (x > Pad && x + w > width) { x = Pad; y += lineH; }
+                if (draw != null)
+                    TextRenderer.DrawText(draw, note, Font, new Rectangle(x, y, width - x, lineH), Color.DimGray, flags | TextFormatFlags.EndEllipsis);
+            }
+            return y + lineH + Pad / 2;
+        }
+
+        void UpdateHeight()
+        {
+            int h = Arrange(null);
+            if (Height != h) Height = h;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            Arrange(e.Graphics);
+        }
+    }
+
     sealed class Treemap : Control
     {
         struct Tile { public RectangleF Rect; public Node Node; }
+
+        /// <summary>Колір вузлів, для яких колір за типом чи віком невідомий (групи дрібних файлів, папки без дат).</summary>
+        public static readonly Color Neutral = Color.FromArgb(128, 128, 134);
 
         static readonly Color[] Palette =
         {
@@ -758,8 +950,12 @@ namespace DiskUsage
         const int MaxNestLevel = 3;
 
         readonly List<Tile> tiles = new List<Tile>();
+        // Переважна категорія файлів у папці (-1 — невідомо); рахується обходом піддерева лише для намальованих папок
+        readonly Dictionary<Node, int> dominantType = new Dictionary<Node, int>();
         Bitmap cache;
         Node root, selected, hot;
+        TreemapColorMode colorMode;
+        DateTime now = DateTime.Now;
 
         public event Action<Node> NodeClicked, NodeDoubleClicked, NodeHover;
 
@@ -770,8 +966,69 @@ namespace DiskUsage
             BackColor = Color.FromArgb(36, 36, 40);
         }
 
-        public Node Root { get { return root; } set { root = value; selected = null; hot = null; Rebuild(); } }
+        public Node Root { get { return root; } set { root = value; selected = null; hot = null; dominantType.Clear(); Rebuild(); } }
         public Node Selected { get { return selected; } set { selected = value; Invalidate(); } }
+
+        public TreemapColorMode ColorMode
+        {
+            get { return colorMode; }
+            set { colorMode = value; dominantType.Clear(); Rebuild(); }
+        }
+
+        /// <summary>Колір вузла в режимах «за типом» і «за віком».</summary>
+        Color ModeColor(Node n)
+        {
+            if (colorMode == TreemapColorMode.Age)
+                return n.Modified == DateTime.MinValue ? Neutral : AgeScale.For(n.Modified, now);
+            if (n.IsGroup) return Neutral;
+            if (n.Kind == NodeKind.File) return FileTypes.Colors[FileTypes.Of(n.Name)];
+            int t = DominantType(n);
+            return t < 0 ? Neutral : FileTypes.Colors[t];
+        }
+
+        /// <summary>Категорія, файли якої займають у папці найбільше місця. Дрібні файли (без розбивки за типами)
+        /// рахуються як невідомі: якщо їх більше, ніж будь-якої категорії, колір нейтральний.</summary>
+        int DominantType(Node dir)
+        {
+            int cached;
+            if (dominantType.TryGetValue(dir, out cached)) return cached;
+            var sizes = new long[FileTypes.Names.Length + 1];
+            int unknown = FileTypes.Names.Length;
+            var stack = new Stack<Node>();
+            stack.Push(dir);
+            while (stack.Count > 0)
+            {
+                var d = stack.Pop();
+                if (d.Children == null) { if (d.IsGroup) sizes[unknown] += d.Size; continue; }
+                foreach (var c in d.Children)
+                {
+                    if (c.Kind == NodeKind.File) sizes[FileTypes.Of(c.Name)] += c.Size;
+                    else stack.Push(c);
+                }
+            }
+            int best = 0;
+            for (int i = 1; i < sizes.Length; i++) if (sizes[i] > sizes[best]) best = i;
+            int result = best == unknown || sizes[best] == 0 ? -1 : best;
+            dominantType[dir] = result;
+            return result;
+        }
+
+        /// <summary>Елементи легенди для режиму.</summary>
+        public static List<KeyValuePair<string, Color>> LegendFor(TreemapColorMode mode)
+        {
+            var list = new List<KeyValuePair<string, Color>>();
+            if (mode == TreemapColorMode.FileType)
+            {
+                for (int i = 0; i < FileTypes.Names.Length; i++) list.Add(new KeyValuePair<string, Color>(FileTypes.Names[i], FileTypes.Colors[i]));
+                list.Add(new KeyValuePair<string, Color>("дрібні файли", Neutral));
+            }
+            else if (mode == TreemapColorMode.Age)
+            {
+                for (int i = 0; i < AgeScale.Labels.Length; i++) list.Add(new KeyValuePair<string, Color>(AgeScale.Labels[i], AgeScale.StopColor(i)));
+                list.Add(new KeyValuePair<string, Color>("без дати", Neutral));
+            }
+            return list;
+        }
 
         public void Rebuild()
         {
@@ -807,6 +1064,7 @@ namespace DiskUsage
         void Build()
         {
             tiles.Clear();
+            now = DateTime.Now;
             cache = new Bitmap(Math.Max(1, Width), Math.Max(1, Height));
             using (var g = Graphics.FromImage(cache))
             {
@@ -836,7 +1094,8 @@ namespace DiskUsage
                 Node n = placed[i].Key;
                 RectangleF r = placed[i].Value;
                 if (r.Width < 1f || r.Height < 1f) continue;
-                Color baseColor = level == 0 ? Palette[i % Palette.Length] : inherited;
+                bool byFolders = colorMode == TreemapColorMode.Folders;
+                Color baseColor = !byFolders ? ModeColor(n) : level == 0 ? Palette[i % Palette.Length] : inherited;
                 tiles.Add(new Tile { Rect = r, Node = n });
 
                 bool nest = n.IsDir && n.Children != null && n.Children.Length > 0 && level < MaxNestLevel &&
@@ -852,7 +1111,9 @@ namespace DiskUsage
                 }
                 else
                 {
-                    Color c = n.IsGroup ? Blend(baseColor, Color.Gray, 0.65) : n.IsDir ? baseColor : Shade(baseColor, 0.18);
+                    // За папками: файли світліші за папки, дрібні — сіруваті. В інших режимах колір несе зміст, а папки трохи темніші
+                    Color c = !byFolders ? (n.IsDir ? Shade(baseColor, -0.12) : baseColor)
+                            : n.IsGroup ? Blend(baseColor, Color.Gray, 0.65) : n.IsDir ? baseColor : Shade(baseColor, 0.18);
                     FillCushion(g, r, c);
                     if (r.Width > 46 && r.Height > lineHeight * 2 + 2)
                         DrawLabel(g, n.Name + "\n" + Display.Size(n.Size), RectangleF.Inflate(r, -3, -2),
@@ -1617,7 +1878,17 @@ namespace DiskUsage
         ToolStripStatusLabel statusLabel;
         ToolStripProgressBar progress;
         ContextMenuStrip ctx;
-        ToolStripMenuItem miOpen, miExplorer, miCopy, miDelete, miGo, miFragAnalyze, miDefrag;
+        ToolStripMenuItem miOpen, miExplorer, miCopy, miDelete, miMove, miGo, miFragAnalyze, miDefrag;
+        ComboBox treemapMode;
+        ColorLegend legend;
+        // Фільтри вкладки «Найбільші файли»
+        ToolStripTextBox filterName;
+        ToolStripComboBox filterExt, filterMinSize, filterAge;
+        ToolStripLabel filterCount;
+        System.Windows.Forms.Timer filterDebounce;
+        static readonly long[] MinSizeChoices = { 1L << 20, 10L << 20, 100L << 20, 1L << 30 };
+        static readonly int[] AgeChoiceMonths = { 0, 6, 12, 36 };
+        bool loadingGroup;
         ContextMenuStrip drivesCtx;
         ToolStripMenuItem miDriveScan, miDriveAnalyze, miDriveOptimize;
         readonly Dictionary<string, MediaInfo> driveMedia = new Dictionary<string, MediaInfo>(StringComparer.OrdinalIgnoreCase);
@@ -1633,7 +1904,8 @@ namespace DiskUsage
         bool scanning;
         Node rootNode, current, ctxNode;
         Node[] curItems = Node.None;
-        Node[] topFiles = Node.None;
+        Node[] allTopFiles = Node.None;   // найбільші файли останнього скану (без видалених і переміщених)
+        Node[] topFiles = Node.None;      // те, що показано: allTopFiles після фільтрів, відсортоване
         readonly SortState folderSort = new SortState(ColSize, false);
         readonly SortState filesSort = new SortState(FColSize, false);
         long driveUsed = -1;      // зайнято на диску кореня сканування (якщо скануємо цілий диск)
@@ -1669,6 +1941,12 @@ namespace DiskUsage
             if (keyData == Keys.Escape && scanning && scanner != null)
             {
                 scanner.Cancel = true;
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.F) && tabs.SelectedTab == tabFiles)
+            {
+                filterName.Focus();
+                filterName.SelectAll();
                 return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
@@ -1779,15 +2057,16 @@ namespace DiskUsage
 
             // Контекстне меню
             ctx = new ContextMenuStrip();
-            miGo = new ToolStripMenuItem("Перейти", null, (s, e) => GoToNode(ctxNode));
+            miGo = new ToolStripMenuItem("Перейти", null, (s, e) => { if (ctxNode != null && ctxNode.IsGroup) OpenGroup(ctxNode); else GoToNode(ctxNode); });
             miOpen = new ToolStripMenuItem("Відкрити", null, (s, e) => OpenNode(ctxNode));
             miExplorer = new ToolStripMenuItem("Показати в Провіднику", null, (s, e) => ShowInExplorer(ctxNode));
             miCopy = new ToolStripMenuItem("Копіювати шлях", null, (s, e) => { if (ctxNode != null) Clipboard.SetText(ctxNode.ShellPath); });
             miDelete = new ToolStripMenuItem("Видалити в кошик…", null, (s, e) => DeleteNode(ctxNode));
             miFragAnalyze = new ToolStripMenuItem("Аналіз фрагментації", null, (s, e) => AnalyzeFragmentation(ctxNode));
             miDefrag = new ToolStripMenuItem("Дефрагментувати…", null, (s, e) => DefragNode(ctxNode));
+            miMove = new ToolStripMenuItem("Перемістити на інший диск…", null, (s, e) => MoveNode(ctxNode));
             ctx.Items.AddRange(new ToolStripItem[] { miGo, miOpen, miExplorer, miCopy, new ToolStripSeparator(),
-                                                     miFragAnalyze, miDefrag, new ToolStripSeparator(), miDelete });
+                                                     miFragAnalyze, miDefrag, new ToolStripSeparator(), miMove, miDelete });
             ctx.Opening += OnCtxOpening;
 
             // Вкладки
@@ -1893,12 +2172,36 @@ namespace DiskUsage
             treemap = new Treemap { Dock = DockStyle.Fill, ContextMenuStrip = ctx };
             treemap.NodeHover += n => { if (n != null) ShowNodeStatus(n); };
             treemap.NodeClicked += OnTreemapClick;
-            treemap.NodeDoubleClicked += GoToNode;
+            treemap.NodeDoubleClicked += n => { if (n.IsGroup) OpenGroup(n); else GoToNode(n); };
+
+            // Над картою — вибір розфарбування і легенда
+            treemapMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Dpi(160), Location = new Point(Dpi(90), Dpi(3)), Font = Font };
+            treemapMode.Items.AddRange(new object[] { "за папками", "за типом файлу", "за віком" });
+            treemapMode.SelectedIndex = 0;
+            treemapMode.SelectedIndexChanged += (s, e) => SetTreemapColorMode((TreemapColorMode)treemapMode.SelectedIndex);
+            var modeLabel = new Label { Text = "Колір карти:", AutoSize = true, Location = new Point(Dpi(6), Dpi(6)), Font = Font };
+            treemapMode.Left = modeLabel.Left + modeLabel.PreferredWidth + Dpi(4);
+            var modeBar = new Panel { Dock = DockStyle.Top, Height = treemapMode.Height + Dpi(6) };
+            modeBar.Controls.Add(modeLabel);
+            modeBar.Controls.Add(treemapMode);
+            legend = new ColorLegend { Dock = DockStyle.Top };
+            SetTreemapColorMode(TreemapColorMode.Folders);
 
             split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = Dpi(5) };
             split.Panel1.Controls.Add(folderList);
             split.Panel2.Controls.Add(treemap);
+            split.Panel2.Controls.Add(legend);
+            split.Panel2.Controls.Add(modeBar);
             tabFolders.Controls.Add(split);
+        }
+
+        void SetTreemapColorMode(TreemapColorMode mode)
+        {
+            treemap.ColorMode = mode;
+            string note = mode == TreemapColorMode.Folders ? "кожна папка верхнього рівня — свій колір; файли світліші, дрібні файли сіруваті"
+                        : mode == TreemapColorMode.FileType ? "папка — за типом, що займає в ній найбільше"
+                        : "папка — середній вік, зважений за розміром";
+            legend.SetItems(Treemap.LegendFor(mode), note);
         }
 
         void BuildFilesTab()
@@ -1934,7 +2237,137 @@ namespace DiskUsage
             };
             tabFiles.Controls.Add(filesList);
             tabFiles.Controls.Add(MakeHint("До " + Display.Num(TopFilesLimit) + " найбільших файлів (від " +
-                Display.Size(Scanner.BigFileThreshold) + "). Подвійний клік — перейти до файлу в дереві, Delete — у кошик."));
+                Display.Size(Scanner.BigFileThreshold) + "). Ctrl+F — пошук. Подвійний клік — перейти до файлу в дереві, Delete — у кошик."));
+            tabFiles.Controls.Add(BuildFilesFilterBar());
+        }
+
+        ToolStrip BuildFilesFilterBar()
+        {
+            var bar = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.Top, Padding = new Padding(Dpi(6), Dpi(2), Dpi(6), Dpi(2)) };
+            filterName = new ToolStripTextBox { AutoSize = false, Width = Dpi(200), ToolTipText = "Частина імені файлу, без урахування регістру (Ctrl+F)" };
+            filterExt = new ToolStripComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = Dpi(190), MaxDropDownItems = 25 };
+            filterMinSize = new ToolStripComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = Dpi(80) };
+            filterAge = new ToolStripComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = Dpi(90) };
+            foreach (var size in MinSizeChoices) filterMinSize.Items.Add(Display.Size(size));
+            filterAge.Items.AddRange(new object[] { "усі", "6 міс.", "1 рік", "3 роки" });
+            filterMinSize.SelectedIndex = 0;
+            filterAge.SelectedIndex = 0;
+            FillExtFilter();
+            var reset = new ToolStripButton("✕ Скинути") { ToolTipText = "Показати всі файли" };
+            reset.Click += (s, e) => ResetFilesFilter();
+            filterCount = new ToolStripLabel { Alignment = ToolStripItemAlignment.Right, ForeColor = Color.DimGray };
+
+            // Пошук спрацьовує після паузи в наборі, щоб список не перебудовувався на кожну літеру
+            filterDebounce = new System.Windows.Forms.Timer { Interval = 300 };
+            filterDebounce.Tick += (s, e) => { filterDebounce.Stop(); ApplyFilesFilter(); };
+            filterName.TextChanged += (s, e) => { filterDebounce.Stop(); filterDebounce.Start(); };
+            filterName.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) { filterDebounce.Stop(); ApplyFilesFilter(); e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Escape) { filterName.Text = ""; e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Down) { filesList.Focus(); e.SuppressKeyPress = true; }
+            };
+            filterExt.SelectedIndexChanged += (s, e) => ApplyFilesFilter();
+            filterMinSize.SelectedIndexChanged += (s, e) => ApplyFilesFilter();
+            filterAge.SelectedIndexChanged += (s, e) => ApplyFilesFilter();
+
+            bar.Items.AddRange(new ToolStripItem[]
+            {
+                new ToolStripLabel("🔍 Ім'я:"), filterName, new ToolStripSeparator(),
+                new ToolStripLabel("Тип:"), filterExt, new ToolStripSeparator(),
+                new ToolStripLabel("Від:"), filterMinSize, new ToolStripSeparator(),
+                new ToolStripLabel("Не змінювалися понад:"), filterAge, new ToolStripSeparator(),
+                reset, filterCount
+            });
+            return bar;
+        }
+
+        /// <summary>Пункт списку розширень у фільтрі: Ext = null — усі, "" — без розширення.</summary>
+        sealed class ExtChoice
+        {
+            public string Ext, Label;
+            public override string ToString() { return Label; }
+        }
+
+        /// <summary>Заповнює фільтр розширень тими, що є серед найбільших файлів (за спаданням сумарного розміру).</summary>
+        void FillExtFilter()
+        {
+            var prev = filterExt.SelectedItem as ExtChoice;
+            filterExt.Items.Clear();
+            filterExt.Items.Add(new ExtChoice { Ext = null, Label = "усі" });
+            int select = 0;
+            foreach (var g in allTopFiles.GroupBy(n => Scanner.ExtOf(n.Name)).Select(g => new { Ext = g.Key, Size = g.Sum(n => n.Size), Count = g.Count() })
+                                         .OrderByDescending(g => g.Size))
+            {
+                if (prev != null && prev.Ext == g.Ext) select = filterExt.Items.Count;
+                filterExt.Items.Add(new ExtChoice
+                {
+                    Ext = g.Ext,
+                    Label = (g.Ext == "" ? "(без розширення)" : g.Ext) + " — " + Display.Size(g.Size) + ", файлів: " + Display.Num(g.Count)
+                });
+            }
+            filterExt.SelectedIndex = select;
+        }
+
+        void ResetFilesFilter()
+        {
+            filterDebounce.Stop();
+            filterName.Text = "";
+            filterExt.SelectedIndex = 0;
+            filterMinSize.SelectedIndex = 0;
+            filterAge.SelectedIndex = 0;
+            filterDebounce.Stop();
+            ApplyFilesFilter();
+        }
+
+        bool FilesFilterActive
+        {
+            get
+            {
+                return filterName.Text.Trim().Length > 0 || filterExt.SelectedIndex > 0 || filterMinSize.SelectedIndex > 0 || filterAge.SelectedIndex > 0;
+            }
+        }
+
+        /// <summary>Відбирає з allTopFiles файли за фільтрами, сортує поточним порядком і показує підсумок.</summary>
+        void ApplyFilesFilter()
+        {
+            if (filterName == null) return;
+            string query = filterName.Text.Trim();
+            var ext = filterExt.SelectedItem as ExtChoice;
+            string extFilter = ext != null ? ext.Ext : null;
+            long minSize = MinSizeChoices[Math.Max(0, filterMinSize.SelectedIndex)];
+            int months = AgeChoiceMonths[Math.Max(0, filterAge.SelectedIndex)];
+            DateTime notAfter = months > 0 ? DateTime.Now.AddMonths(-months) : DateTime.MaxValue;
+
+            var list = new List<Node>();
+            foreach (var n in allTopFiles)
+            {
+                if (n.Size < minSize) continue;
+                if (extFilter != null && Scanner.ExtOf(n.Name) != extFilter) continue;
+                if (months > 0 && (n.Modified == DateTime.MinValue || n.Modified > notAfter)) continue;
+                if (query.Length > 0 && n.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) < 0) continue;
+                list.Add(n);
+            }
+            var selected = SelectedNode(filesList, topFiles);
+            topFiles = list.ToArray();
+            if (filesSort.Column == FColFrags) PrefetchFragments(topFiles);
+            filesSort.Apply(topFiles, FilesComparer);
+            filesList.ResetVirtual(topFiles.Length);
+            int idx = selected != null ? Array.IndexOf(topFiles, selected) : -1;
+            if (idx >= 0) { filesList.SelectedIndices.Add(idx); filesList.EnsureVisible(idx); }
+
+            long shownSize = 0;
+            foreach (var n in topFiles) shownSize += n.Size;
+            string summary = "показано " + Display.Num(topFiles.Length) + " з " + Display.Num(allTopFiles.Length) + ", " + Display.Size(shownSize);
+            filterCount.Text = summary;
+            if (FilesFilterActive && !scanning && tabs.SelectedTab == tabFiles) statusLabel.Text = "Найбільші файли: " + summary;
+        }
+
+        /// <summary>Прибирає зі списків найбільших файлів вузол n і все, що під ним.</summary>
+        void RemoveFromTopFiles(Node n)
+        {
+            allTopFiles = allTopFiles.Where(f => !f.IsUnder(n)).ToArray();
+            ApplyFilesFilter();
         }
 
         void BuildExtTab()
@@ -2404,9 +2837,10 @@ namespace DiskUsage
             lock (sc.BigFiles) big = new List<Node>(sc.BigFiles);
             big.Sort(Node.BySizeDesc);
             if (big.Count > TopFilesLimit) big.RemoveRange(TopFilesLimit, big.Count - TopFilesLimit);
-            topFiles = big.ToArray();
+            allTopFiles = big.ToArray();
             filesSort.Reset();
-            filesList.ResetVirtual(topFiles.Length);
+            FillExtFilter();
+            ApplyFilesFilter();
 
             FillExtList(sc);
             folderSort.Reset();
@@ -2489,11 +2923,12 @@ namespace DiskUsage
             if (current == null) return;
             var parts = new List<string>
             {
-                current.FullPath + "     " + Display.Size(current.Size) + " на диску",
+                current.FullPath + (current.IsGroup ? "  ›  " + current.Name : "") + "     " + Display.Size(current.Size) + " на диску",
                 "логічно: " + Display.Size(current.Logical),
-                "файлів: " + Display.Num(current.Files),
-                "папок: " + Display.Num(current.Dirs)
+                "файлів: " + Display.Num(current.Files)
             };
+            if (current.IsGroup) parts.Add("Backspace — назад до папки");
+            else parts.Add("папок: " + Display.Num(current.Dirs));
             if (current.Problem != null) parts.Add("⚠ " + current.Problem + (current.HasOwnProblem ? " — цифри неповні" : ""));
             if (current == rootNode && !rootNode.Incomplete && driveUsed > 0)
             {
@@ -2526,7 +2961,56 @@ namespace DiskUsage
         {
             if (n == null) return;
             if (n.IsDir) ShowNode(n);
-            else if (!n.IsGroup) ShowInExplorer(n);
+            else if (n.IsGroup) OpenGroup(n);
+            else ShowInExplorer(n);
+        }
+
+        /// <summary>Відкриває групу дрібних файлів як папку. Під час сканування файли поштучно не зберігаються,
+        /// тож при першому відкритті папку перечитуємо у фоновому потоці й беремо файли, менші за поріг.
+        /// Жорсткі посилання тут не відсіюються: такий файл показано з повним розміром.</summary>
+        void OpenGroup(Node g)
+        {
+            if (g == null || !g.IsGroup) return;
+            tabs.SelectedTab = tabFolders;
+            if (g.Children != null) { ShowNode(g); return; }
+            if (loadingGroup) return;
+            loadingGroup = true;
+            string dir = g.ShellPath;
+            Cursor = Cursors.WaitCursor;
+            statusLabel.Text = "Читаю список дрібних файлів: " + dir + "…";
+            var t = new Thread(() =>
+            {
+                var entries = new List<DirEntry>();
+                int err;
+                try { err = Native.ReadDirectory(dir.EndsWith("\\") ? dir : dir + "\\", entries); }
+                catch (Exception) { err = -1; }
+                var files = new List<Node>();
+                foreach (var e in entries)
+                {
+                    if ((e.Attributes & Native.ATTR_DIRECTORY) != 0 || e.Allocated >= Scanner.BigFileThreshold) continue;
+                    files.Add(new Node { Name = e.Name, Parent = g, Kind = NodeKind.File, Size = e.Allocated, Logical = e.Logical, Files = 1,
+                                         Modified = Scanner.FileTimeToLocal(e.LastWrite) });
+                }
+                files.Sort(Node.BySizeDesc);
+                try { BeginInvoke((MethodInvoker)delegate { GroupLoaded(g, files.ToArray(), err); }); } catch { }
+            }) { IsBackground = true };
+            t.Start();
+        }
+
+        void GroupLoaded(Node g, Node[] files, int err)
+        {
+            loadingGroup = false;
+            Cursor = Cursors.Default;
+            // За час читання дерево могли пересканувати або групу — видалити разом із папкою
+            if (rootNode == null || !g.IsUnder(rootNode) || !g.Parent.Children.Contains(g)) return;
+            if (g.Children == null) g.Children = files;
+            ShowNode(g);
+            long listed = files.Sum(f => f.Size);
+            string text = "Дрібних файлів: " + Display.Num(files.Length) + ", " + Display.Size(listed) + " на диску";
+            if (err != 0) text += "   •   ⚠ папку прочитано не повністю: " + (err > 0 ? new Win32Exception(err).Message : "невідома помилка");
+            else if (files.Length != g.Files || listed != g.Size) text += "   •   під час сканування було " + Display.Num(g.Files) + ", " + Display.Size(g.Size) +
+                                                                          " (вміст змінився або є жорсткі посилання)";
+            statusLabel.Text = text;
         }
 
         /// <summary>Папку відкриває в дереві, файл — показує виділеним у його папці.</summary>
@@ -2567,10 +3051,11 @@ namespace DiskUsage
                     : src == filesList ? SelectedNode(filesList, topFiles)
                     : src == treemap ? treemap.Selected : null;
             if (ctxNode == null) { e.Cancel = true; return; }
-            miGo.Visible = src != folderList;
-            miGo.Text = ctxNode.IsDir ? "Перейти в цю папку" : "Перейти до файлу в дереві";
+            miGo.Visible = src != folderList || ctxNode.IsGroup;
+            miGo.Text = ctxNode.IsGroup ? "Показати дрібні файли" : ctxNode.IsDir ? "Перейти в цю папку" : "Перейти до файлу в дереві";
             miOpen.Enabled = !ctxNode.IsGroup;
             miDelete.Enabled = !ctxNode.IsGroup && ctxNode.Parent != null && !scanning;
+            miMove.Enabled = miDelete.Enabled;
             miFragAnalyze.Enabled = !ctxNode.IsGroup && !scanning;
             miDefrag.Enabled = !ctxNode.IsGroup && !scanning;
         }
@@ -2644,15 +3129,122 @@ namespace DiskUsage
             bool verified = binBefore.HasValue && binAfter.HasValue;
             bool inRecycleBin = verified ? binAfter.Value > binBefore.Value : recyclable;
 
-            n.Detach();
-            RefreshDriveUsed();
-            if (inRecycleBin) recycledBytes += n.Size;
-            topFiles = topFiles.Where(f => !f.IsUnder(n)).ToArray();
-            filesList.ResetVirtual(topFiles.Length);
-            ShowNode(current != null && current.IsUnder(n) ? n.Parent : current);
+            long size = n.Size;
+            RemoveFromTree(n);
+            if (inRecycleBin) recycledBytes += size;
             string outcome = inRecycleBin ? (verified ? "У кошик: " : "Ймовірно, у кошик (не вдалося перевірити): ")
                                           : "Видалено назавжди: ";
-            statusLabel.Text = outcome + path + " (" + Display.Size(n.Size) + ")";
+            statusLabel.Text = outcome + path + " (" + Display.Size(size) + ")";
+        }
+
+        /// <summary>Вилучає з дерева і списків вузол, якого вже немає на диску (видалено або переміщено), і оновлює вигляд.
+        /// Файл з розгорнутої групи дрібних файлів зменшує підсумки групи; порожня група зникає.</summary>
+        void RemoveFromTree(Node n)
+        {
+            Node group = n.Parent.IsGroup ? n.Parent : null;
+            if (group != null)
+            {
+                // Розмір групи зі сканування не містить повторів жорстких посилань, а перелік — містить:
+                // не віднімаємо більше, ніж є в групі, щоб підсумки предків не стали меншими за правду
+                n.Size = Math.Min(n.Size, Math.Max(0, group.Size));
+                n.Logical = Math.Min(n.Logical, Math.Max(0, group.Logical));
+            }
+            n.Detach();
+            Node show = current != null && current.IsUnder(n) ? n.Parent : current;
+            if (group != null)
+            {
+                if (group.Children.Length == 0)
+                {
+                    group.Files = Math.Max(0, group.Files);
+                    group.Detach();
+                    if (show == group) show = group.Parent;
+                }
+                else group.Name = Scanner.SmallFilesGroupName(Math.Max(0, group.Files));
+            }
+            RefreshDriveUsed();
+            RemoveFromTopFiles(n);
+            ShowNode(show);
+        }
+
+        /// <summary>Переміщує файл або папку на інший том (FO_MOVE оболонки: копіювання + видалення джерела, з прогресом і скасуванням).</summary>
+        void MoveNode(Node n)
+        {
+            if (n == null || n.IsGroup || n.Parent == null || scanning) return;
+            string path = n.FullPath;
+            if (!ShellCanHandle(path)) return;
+
+            string target;
+            using (var dlg = new FolderBrowserDialog { Description = "Куди перемістити «" + n.Name + "» (" + Display.Size(n.Size) + ")? Оберіть папку на іншому диску.",
+                                                       ShowNewFolderButton = true })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                target = dlg.SelectedPath;
+            }
+
+            string srcVolume = Native.VolumeRoot(path), dstVolume = Native.VolumeRoot(target);
+            if (srcVolume != null && dstVolume != null && string.Equals(srcVolume, dstVolume, StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(this, "Обрана папка на тому самому диску (" + srcVolume + "), що й «" + n.Name + "».\n\n" +
+                                      "Переміщення в межах диска місця не звільняє. Оберіть папку на іншому диску.",
+                                Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string dest = Path.Combine(target, n.Name);
+            if (dest.Length > ShellMaxPath)
+            {
+                MessageBox.Show(this, "Шлях призначення задовгий для оболонки Windows (" + dest.Length + " символів, можна до " + ShellMaxPath + "):\n" + dest,
+                                Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            // Записано буде логічний розмір (стиснення й розрідженість на новому місці можуть і не зберегтися)
+            long need = Math.Max(n.Logical, n.Size);
+            long? free = Native.FreeBytes(target);
+            if (free.HasValue && free.Value < need)
+            {
+                MessageBox.Show(this, "На цільовому диску замало місця.\n\nПотрібно: " + Display.Size(need) + "\nВільно: " + Display.Size(free.Value) +
+                                      "\n\n" + target, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string question = "Перемістити " + (n.IsDir ? "папку" : "файл") + "?\n\n" + path + "\n→ " + target +
+                              "\n\nНа диску: " + Display.Size(n.Size) + (n.IsDir ? ", файлів: " + Display.Num(n.Files) : "") +
+                              "\nНа цільовому диску вільно: " + (free.HasValue ? Display.Size(free.Value) : "невідомо") +
+                              (File.Exists(dest) || Directory.Exists(dest) ? "\n\n⚠ У цільовій папці вже є «" + n.Name + "» — Windows спитає, що з ним робити." : "");
+            if (MessageBox.Show(this, question, "Переміщення на інший диск", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+
+            bool aborted;
+            int rc;
+            Cursor = Cursors.WaitCursor;
+            try { rc = Native.MoveToFolder(Handle, path, target, out aborted); }
+            finally { Cursor = Cursors.Default; }
+            bool stillExists = File.Exists(path) || Directory.Exists(path);
+            bool arrived = File.Exists(dest) || Directory.Exists(dest);
+
+            if (!stillExists)
+            {
+                long size = n.Size;
+                RemoveFromTree(n);
+                statusLabel.Text = "Переміщено: " + path + " → " + dest + " (" + Display.Size(size) + ")";
+                return;
+            }
+
+            string reason = aborted ? "операцію скасовано" : rc == 0 ? "Windows повідомила про успіх, але об'єкт лишився на місці" : Native.DescribeShellError(rc);
+            if (n.IsDir && arrived)
+            {
+                // Папку переносять по файлу: частина вже може бути на новому місці, а дерево про це не знає
+                statusLabel.Text = "Переміщено частково (" + reason + "): " + path + " → " + dest;
+                if (MessageBox.Show(this, "Папку переміщено не повністю: " + reason + ".\n\n" + path + "\n→ " + dest +
+                                          "\n\nЧастина вмісту вже на новому місці. Пересканувати, щоб оновити цифри?",
+                                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes && rootNode != null)
+                    StartScan(rootNode.Name);
+                return;
+            }
+            statusLabel.Text = (aborted ? "Переміщення скасовано: " : "Не вдалося перемістити (" + reason + "): ") + path;
+            if (!aborted)
+                MessageBox.Show(this, "Не вдалося перемістити: " + reason + "\n" + path, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         static bool IsAdmin()
