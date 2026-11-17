@@ -202,7 +202,8 @@ namespace DiskUsage
             new JobDialog(this, what + " — " + dir).Run(job =>
             {
                 job.Log("Папка: " + dir);
-                job.Log(decompress ? "Розпакування: compact /u (класичне NTFS і XPRESS/LZX)" : "Алгоритм: " + CompressDialog.KindName(kind));
+                job.Log(decompress ? "Розпакування: класичне NTFS і XPRESS/LZX" : "Алгоритм: " + CompressDialog.KindName(kind));
+                job.Log("Посилання (junction/symlink) пропускаються: стискається лише вміст самої папки.");
                 job.Log("");
                 var r = decompress ? Compression.Decompress(dir, () => job.Cancelled, s => job.Progress(s, 0, 0))
                                    : Compression.Compress(dir, kind, () => job.Cancelled, s => job.Progress(s, 0, 0));

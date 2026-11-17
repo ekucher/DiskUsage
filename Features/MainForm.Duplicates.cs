@@ -95,6 +95,8 @@ namespace DiskUsage
             tabDups.Controls.Add(MakeHint("Порівнюється вміст (SHA-256), а не імена; жорсткі посилання на один файл дублікатами не вважаються. " +
                                           "Виділіть зайві копії (Ctrl/Shift + клік) → Delete або правий клік. Подвійний клік — показати в Провіднику."));
             tabDups.Controls.Add(bar);
+            // Поки вкладка була прихована, файли могли видалити в дереві чи іншою програмою — прибираємо їх зі списку
+            tabDups.VisibleChanged += (s, e) => { if (tabDups.Visible) PruneVanishedDups(); };
             UpdateDupsUi();
         }
 
@@ -295,22 +297,35 @@ namespace DiskUsage
             else MessageBox.Show(this, "Файлу вже немає на місці:\n" + path, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
-        /// <summary>Видаляє в кошик виділені файли груп. Не дає прибрати всі копії групи.</summary>
+        /// <summary>Видаляє в кошик виділені файли груп. Не дає прибрати всі копії групи; перед видаленням перевіряє,
+        /// що дані пошуку ще правдиві (див. DuplicateFinder.VerifyBeforeDelete).</summary>
         void DeleteDuplicates()
         {
             if (dupRunning || scanning || dupResult == null) return;
             var files = SelectedDupFiles();
             if (files.Count == 0) return;
+            var selected = new HashSet<DuplicateFile>(files);
 
             // Хоча б одна копія кожної групи має лишитися
+            var touched = new List<DuplicateGroup>();
+            int volatileOnly = 0;
+            string volatileExample = null;
             foreach (var g in dupResult.Groups)
             {
-                int picked = g.Files.Count(f => files.Contains(f));
-                if (picked > 0 && picked == g.Files.Count)
+                int picked = g.Files.Count(f => selected.Contains(f));
+                if (picked == 0) continue;
+                if (picked == g.Files.Count)
                 {
                     MessageBox.Show(this, "Виділено всі копії файлу:\n" + g.Files[0].Path + "\n\nЛиште невиділеною хоча б одну копію — " +
                                           "інакше вміст зникне повністю.", "Видалення дублікатів", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
+                }
+                touched.Add(g);
+                var keptCopies = g.Files.Where(f => !selected.Contains(f)).ToList();
+                if (keptCopies.All(f => DuplicateFinder.IsTempOrCache(f.Path)))
+                {
+                    volatileOnly++;
+                    if (volatileExample == null) volatileExample = keptCopies[0].Path;
                 }
             }
             foreach (var f in files) if (!ShellCanHandle(f.Path)) return;
@@ -321,17 +336,33 @@ namespace DiskUsage
             foreach (var f in files.Take(12)) sb.Append(f.Path).Append('\n');
             if (files.Count > 12) sb.Append("… і ще ").Append(files.Count - 12).Append('\n');
             string what = sb + "\nФайлів: " + files.Count + ", на диску: " + Display.Size(total);
+            string volatileNote = volatileOnly == 0 ? "" :
+                "\n\n⚠ У " + volatileOnly + " " + Plural(volatileOnly, "групі", "групах", "групах") +
+                " єдина копія, що лишиться, лежить у тимчасовій папці чи кеші — її можуть автоматично видалити програми або очищення диска. " +
+                "Краще лишити копію в постійній папці. Наприклад:\n" + volatileExample;
             string question = noBin.Count == 0
-                ? "Перемістити в кошик зайві копії?\n\n" + what + "\n\nУ кожній групі лишиться щонайменше одна копія."
+                ? "Перемістити в кошик зайві копії?\n\n" + what + "\n\nУ кожній групі лишиться щонайменше одна копія." + volatileNote
                 : "⚠ " + noBin.Count + " з цих файлів " + (noBin.Count == 1 ? "лежить" : "лежать") +
-                  " на диску без кошика (мережевому або знімному) — їх буде видалено НАЗАВЖДИ.\n\n" + what + "\n\nПродовжити?";
+                  " на диску без кошика (мережевому або знімному) — їх буде видалено НАЗАВЖДИ.\n\n" + what + volatileNote + "\n\nПродовжити?";
             if (MessageBox.Show(this, question, noBin.Count == 0 ? "Видалення в кошик" : "Безповоротне видалення",
                                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
 
+            // Дані пошуку могли застаріти: файли змінили, перемістили чи видалили (зокрема в дереві або іншою програмою)
+            string problem = VerifyDupsBeforeDelete(touched, selected);
+            if (problem != null)
+            {
+                statusLabel.Text = "Дублікати: видалення скасовано — дані пошуку застаріли";
+                MessageBox.Show(this, "Нічого не видалено: результати пошуку застаріли.\n\n" + problem +
+                                      "\n\nЗапустіть пошук дублікатів ще раз.", "Видалення дублікатів", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             int toBin = 0, permanent = 0, staleTotals = 0;
             long binBytes = 0, permanentBytes = 0;
             var failed = new List<string>();
+            var gone = new HashSet<DuplicateFile>();
+            var nodes = new List<Node>();
             bool aborted = false;
             Cursor = Cursors.WaitCursor;
             try
@@ -346,30 +377,22 @@ namespace DiskUsage
                         continue;
                     }
                     if (r.InRecycleBin) { toBin++; binBytes += f.Allocated; } else { permanent++; permanentBytes += f.Allocated; }
-
-                    foreach (var g in dupResult.Groups) g.Files.Remove(f);
-                    // Файл у дереві скану: прибираємо вузол, щоб підсумки папок одразу зменшились
+                    gone.Add(f);
+                    // Файл у дереві скану: вузол приберемо разом з усіма, щоб підсумки папок одразу зменшились
                     var node = FindNode(f.Path);
                     if (node != null && node.Kind == NodeKind.File && node.Parent != null)
                     {
-                        long size = node.Size;
-                        RemoveFromTree(node);
-                        if (r.InRecycleBin) recycledBytes += size;
+                        nodes.Add(node);
+                        if (r.InRecycleBin) recycledBytes += node.Size;
                     }
                     else if (rootNode != null && IsUnderPath(f.Path, rootNode.Name)) staleTotals++;
                 }
+                RemoveFilesFromTree(nodes);
             }
             finally { Cursor = Cursors.Default; }
 
-            // Групи, де лишилася одна копія, — уже не дублікати
-            foreach (var g in dupResult.Groups)
-            {
-                long sum = 0, max = 0;
-                foreach (var f in g.Files) { sum += f.Allocated; if (f.Allocated > max) max = f.Allocated; }
-                g.Wasted = sum - max;
-            }
-            dupResult.Groups.RemoveAll(g => g.Files.Count < 2);
-            ShowDupGroups();
+            foreach (var g in dupResult.Groups) g.Files.RemoveAll(f => gone.Contains(f));
+            RecountDupGroups();
             if (rootNode != null) UpdatePathLabel();
 
             var parts = new List<string>();
@@ -382,6 +405,111 @@ namespace DiskUsage
             if (failed.Count > 0)
                 MessageBox.Show(this, "Не вдалося видалити:\n\n" + string.Join("\n", failed.Take(15)) + (failed.Count > 15 ? "\n…" : ""),
                                 Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+
+        /// <summary>Скільки байтів можна перехешувати без окремого вікна (на потоці інтерфейсу).</summary>
+        const long DupVerifyInlineBytes = 256L << 20;
+
+        /// <summary>Повторна перевірка перед видаленням. Невеликий обсяг — одразу, великий — у вікні з прогресом і «Зупинити».</summary>
+        string VerifyDupsBeforeDelete(List<DuplicateGroup> touched, HashSet<DuplicateFile> selected)
+        {
+            long bytes = touched.Sum(g => g.Size);
+            if (bytes <= DupVerifyInlineBytes)
+            {
+                Cursor = Cursors.WaitCursor;
+                try { return DuplicateFinder.VerifyBeforeDelete(touched, selected, null, null); }
+                finally { Cursor = Cursors.Default; }
+            }
+            string problem = "Перевірку не завершено.";
+            using (var dlg = new JobDialog(this, "Перевірка копій перед видаленням"))
+            {
+                dlg.Run(job =>
+                {
+                    job.Log("Перевіряю, що файли не змінилися, і перечитую копії, які лишаться (" + Display.Size(bytes) + ")…");
+                    problem = DuplicateFinder.VerifyBeforeDelete(touched, selected, () => job.Cancelled,
+                        (path, done, total) => job.Progress("Перевірка: " + path, done, total));
+                    // Вікно закриється саме, щойно JobDialog позначить завдання завершеним (його «завершено» йде слідом у черзі)
+                    job.BeginInvoke((MethodInvoker)(() => job.BeginInvoke((MethodInvoker)job.Close)));
+                });
+            }
+            return problem;
+        }
+
+        /// <summary>Перераховує «зайве» груп, прибирає групи з однією копією й оновлює список.</summary>
+        void RecountDupGroups()
+        {
+            foreach (var g in dupResult.Groups)
+            {
+                long sum = 0, max = 0;
+                foreach (var f in g.Files) { sum += f.Allocated; if (f.Allocated > max) max = f.Allocated; }
+                g.Wasted = sum - max;
+            }
+            dupResult.Groups.RemoveAll(g => g.Files.Count < 2);
+            ShowDupGroups();
+        }
+
+        /// <summary>Прибирає з результатів файли, яких уже немає (видалені в дереві, іншою програмою тощо).
+        /// Викликається, коли вкладка «Дублікати» стає видимою.</summary>
+        void PruneVanishedDups()
+        {
+            if (dupResult == null || dupRunning) return;
+            bool changed = false;
+            foreach (var g in dupResult.Groups)
+                if (g.Files.RemoveAll(f => !File.Exists(f.Path)) > 0) changed = true;
+            if (changed) RecountDupGroups();
+        }
+
+        /// <summary>Вилучає з дерева кілька файлів за раз: віднімає розміри від предків, сортує кожного зачепленого предка
+        /// й оновлює вигляд, підсумок диска та список найбільших файлів по одному разу (RemoveFromTree робить це на кожен файл).</summary>
+        void RemoveFilesFromTree(List<Node> nodes)
+        {
+            if (nodes.Count == 0) return;
+            var removed = new HashSet<Node>(nodes);
+            var touched = new HashSet<Node>();
+            var emptyGroups = new List<Node>();
+            foreach (var byParent in nodes.Distinct().GroupBy(n => n.Parent))
+            {
+                Node parent = byParent.Key;
+                bool isGroup = parent.IsGroup;
+                long size = 0, logical = 0, count = 0, unread = 0;
+                foreach (var n in byParent)
+                {
+                    if (isGroup)
+                    {
+                        // Як у RemoveFromTree: не віднімаємо більше, ніж є в групі (жорсткі посилання)
+                        n.Size = Math.Min(n.Size, Math.Max(0, parent.Size - size));
+                        n.Logical = Math.Min(n.Logical, Math.Max(0, parent.Logical - logical));
+                    }
+                    size += n.Size; logical += n.Logical; count += n.Files; unread += n.UnreadDirs;
+                }
+                parent.Children = parent.Children.Where(c => !removed.Contains(c)).ToArray();
+                for (Node a = parent; a != null; a = a.Parent)
+                {
+                    a.Size -= size; a.Logical -= logical; a.Files -= count; a.UnreadDirs -= unread;
+                    touched.Add(a);
+                }
+                if (isGroup)
+                {
+                    if (parent.Children.Length == 0) emptyGroups.Add(parent);
+                    else parent.Name = Scanner.SmallFilesGroupName(Math.Max(0, parent.Files));
+                }
+            }
+            foreach (var a in touched) if (a.Children != null) Array.Sort(a.Children, Node.BySizeDesc);
+
+            Node show = current;
+            if (show != null)
+                foreach (var n in nodes)
+                    if (show.IsUnder(n)) { show = n.Parent; break; }
+            foreach (var grp in emptyGroups)
+            {
+                grp.Files = Math.Max(0, grp.Files);
+                grp.Detach();
+                if (show == grp) show = grp.Parent;
+            }
+            RefreshDriveUsed();
+            allTopFiles = allTopFiles.Where(f => !removed.Contains(f)).ToArray();
+            ApplyFilesFilter();
+            ShowNode(show);
         }
 
         /// <summary>Шлях відносно папки dir («…\a\b.txt»); якщо він не всередині dir — повний шлях.</summary>

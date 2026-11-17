@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace DiskUsage
 {
@@ -94,6 +95,10 @@ namespace DiskUsage
         public long Total, TotalCount, Cleanable, CleanableCount;
         public long Deleted, Skipped, Recent, Errors, Links, UnreadableDirs;
         public bool RootDenied, AnyRoot;
+        /// <summary>Об'єкти, що через підміну шляху опинилися поза коренем категорії (не чіпали).</summary>
+        public long Escaped;
+        /// <summary>Корінь відхилено (корінь диска, системна папка…) — чому; null — гаразд.</summary>
+        public string Refused;
     }
 
     static class Cleanup
@@ -107,12 +112,6 @@ namespace DiskUsage
 
         const uint ATTR_COMPRESSED = 0x800;
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern bool DeleteFileW(string path);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern bool SetFileAttributesW(string path, uint attrs);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern bool RemoveDirectoryW(string path);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHQueryRecycleBinW")]
         static extern int SHQueryRecycleBinRaw(string rootPath, IntPtr info);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHEmptyRecycleBinW")]
@@ -232,6 +231,17 @@ namespace DiskUsage
             cm.Exists = true;
             list.Add(cm);
 
+            // Перевірка шляхів: змінні середовища можуть вказувати на корінь диска (TMP=D:\), профіль чи системну папку,
+            // а порожній GetFolderPath дає відносний шлях (після перезапуску з правами адміністратора поточна папка — System32)
+            foreach (var it in list)
+            {
+                foreach (string p in it.Paths)
+                {
+                    string why = PathProblem(p);
+                    if (why != null) { Disable(it, why); break; }
+                }
+            }
+
             // Вимірювання
             bool admin = IsAdmin();
             foreach (var it in list)
@@ -247,6 +257,7 @@ namespace DiskUsage
                 HashSet<long> seen = it.Id == "winsxs" ? new HashSet<long>() : null;
                 foreach (string p in it.Paths)
                     Sweep(p, false, cutoff, cancelled, progress, st, seen);
+                if (st.Refused != null) { Disable(it, st.Refused); continue; }
 
                 it.Exists = st.AnyRoot;
                 it.Size = st.Total; it.Count = st.TotalCount;
@@ -392,9 +403,26 @@ namespace DiskUsage
                 }
             }
 
+            foreach (string p in item.Paths)
+            {
+                string why = PathProblem(p);
+                if (why != null)
+                {
+                    res.Blocked = true;
+                    res.Note = "Відмовлено з міркувань безпеки: " + why + ". Нічого не видалено.";
+                    return res;
+                }
+            }
+
             long cutoff = item.MinAge == TimeSpan.Zero ? long.MaxValue : DateTime.UtcNow.ToFileTimeUtc() - item.MinAge.Ticks;
             var before = new SweepStats();
             foreach (string p in item.Paths) Sweep(p, false, long.MaxValue, cancelled, progress, before, null);
+            if (before.Refused != null)
+            {
+                res.Blocked = true;
+                res.Note = "Відмовлено з міркувань безпеки: " + before.Refused + ". Нічого не видалено.";
+                return res;
+            }
 
             var st = new SweepStats();
             foreach (string p in item.Paths)
@@ -416,6 +444,8 @@ namespace DiskUsage
             if (res.Skipped > 0) sb.Append(" Пропущено (зайняті або немає доступу): " + Display.Num(res.Skipped) + ".");
             if (res.Recent > 0) sb.Append(" Лишено свіжих (молодших за " + (int)item.MinAge.TotalHours + " год): " + Display.Num(res.Recent) + ".");
             if (st.Links > 0) sb.Append(" Посилань (junction/symlink) не чіпали: " + Display.Num(st.Links) + ".");
+            if (st.Escaped > 0) sb.Append(" Не чіпали через підміну шляху (об'єкт опинився поза категорією): " + Display.Num(st.Escaped) + ".");
+            if (st.Refused != null) sb.Append(" Відмовлено з міркувань безпеки: " + st.Refused + ".");
             if (res.Errors > 0) sb.Append(" Помилок: " + Display.Num(res.Errors) + ".");
             if (st.RootDenied && st.TotalCount == 0) sb.Append(" " + char.ToUpper(DeniedText[0]) + DeniedText.Substring(1) + ".");
             if (res.Cancelled) sb.Append(" Скасовано користувачем.");
@@ -446,100 +476,211 @@ namespace DiskUsage
 
         // ───────────── Обхід: вимірювання або видалення ─────────────
 
-        /// <summary>Обходить target (папку або окремий файл). У режимі delete видаляє файли не новіші за cutoff
-        /// (FILETIME UTC); не заходить у reparse point і не видаляє їх; потім прибирає порожні підпапки.</summary>
+        /// <summary>Обходить target (папку або окремий файл). У режимі delete видаляє файли, старші за cutoff (FILETIME UTC;
+        /// вік — за найновішим із часів створення, запису й зміни), потім прибирає порожні підпапки. Усе — через перевірені
+        /// дескриптори (GuardedFs): у посилання не заходить і не видаляє їх, а файл чи папку, що через підміну шляху
+        /// опинилися поза коренем категорії, не чіпає.</summary>
         internal static void Sweep(string target, bool delete, long cutoff, Func<bool> cancelled, Action<string> progress,
                                    SweepStats st, HashSet<long> seen)
         {
-            string startDir; string onlyName = null;
-            if (Directory.Exists(target)) startDir = target.EndsWith("\\") ? target : target + "\\";
-            else if (File.Exists(target))
+            if (!GuardedFs.IsAbsolute(target)) { st.Refused = "шлях не абсолютний (" + target + ")"; return; }
+            bool isDir = Directory.Exists(target);
+            if (!isDir)
             {
-                startDir = Path.GetDirectoryName(target);
-                if (!startDir.EndsWith("\\")) startDir += "\\";
-                onlyName = Path.GetFileName(target);
+                if (File.Exists(target)) SweepFile(target, delete, cutoff, st, seen);
+                return;
             }
-            else return;
             st.AnyRoot = true;
 
-            var stack = new Stack<string>();
-            stack.Push(startDir);
-            var dirs = new List<KeyValuePair<string, long>>();
-            var entries = new List<DirEntry>();
-            bool first = true;
-            long tick = 0;
-
-            while (stack.Count > 0 && !cancelled())
+            string rootFinal; int err;
+            using (var root = GuardedFs.OpenRoot(target, out rootFinal, out err))
             {
-                string path = stack.Pop();
-                entries.Clear();
-                int err = Native.ReadDirectory(path, entries);
-                if (err != 0)
+                if (root == null)
                 {
-                    if (first && err == Native.ERROR_ACCESS_DENIED) st.RootDenied = true;
-                    else if (err != Native.ERROR_FILE_NOT_FOUND && err != Native.ERROR_PATH_NOT_FOUND)
-                    {
-                        if (err == Native.ERROR_ACCESS_DENIED) st.UnreadableDirs++; else st.Errors++;
-                    }
+                    if (err == Native.ERROR_ACCESS_DENIED) st.RootDenied = true;
+                    else if (err != Native.ERROR_FILE_NOT_FOUND && err != Native.ERROR_PATH_NOT_FOUND) st.Errors++;
+                    return;
                 }
-                bool isRoot = first;
-                first = false;
+                // Корінь міг виявитися junction'ом на диск чи системну папку — перевіряємо справжній шлях
+                string why = RootProblem(rootFinal);
+                if (why != null) { st.Refused = why; return; }
 
-                foreach (var e in entries)
+                var wc = new WalkCounters();
+                var dirs = new List<GuardedEntry>();
+                var dirPaths = new List<string>();
+                long tick = 0;
+                Action<string, GuardedEntry> onFile = delegate(string dir, GuardedEntry e)
                 {
-                    if (isRoot && onlyName != null && !string.Equals(e.Name, onlyName, StringComparison.OrdinalIgnoreCase)) continue;
-                    if ((e.Attributes & Native.ATTR_REPARSE) != 0) { st.Links++; continue; }
-                    if ((e.Attributes & Native.ATTR_DIRECTORY) != 0)
-                    {
-                        if (onlyName != null && isRoot) continue;
-                        string sub = path + e.Name + "\\";
-                        stack.Push(sub);
-                        if (delete) dirs.Add(new KeyValuePair<string, long>(sub, e.LastWrite));
-                        continue;
-                    }
-
-                    if (seen != null && e.FileId > 0 && !seen.Add(e.FileId)) continue;   // жорстке посилання вже пораховано
-                    long alloc = Compression.OnDisk(path + e.Name, e);
+                    if (seen != null && e.E.FileId > 0 && !seen.Add(e.E.FileId)) return;   // жорстке посилання вже пораховано
+                    string full = GuardedFs.Join(dir, e.E.Name);
+                    long alloc = Compression.OnDisk(full, e.E);
                     st.Total += alloc; st.TotalCount++;
-                    bool old = e.LastWrite == 0 || e.LastWrite <= cutoff;
-                    if (!old) { st.Recent++; continue; }
+                    if (!GuardedFs.IsOld(e.Creation, e.Change, e.E.LastWrite, cutoff)) { st.Recent++; return; }
                     st.Cleanable += alloc; st.CleanableCount++;
+                    if (!delete || cancelled()) return;
+                    Count(GuardedFs.DeleteFile(full, rootFinal, null, cutoff), st);
+                    if (progress != null && (++tick % 500) == 0) progress("Видалено файлів: " + Display.Num(st.Deleted));
+                };
+                Action<string, GuardedEntry> onSubdir = null;
+                if (delete)
+                    onSubdir = delegate(string dir, GuardedEntry e) { dirs.Add(e); dirPaths.Add(GuardedFs.Join(dir, e.E.Name)); };
 
-                    if (delete)
-                    {
-                        if (DeleteOne(path + e.Name, st)) st.Deleted++;
-                        if (progress != null && (++tick % 500) == 0) progress("Видалено файлів: " + Display.Num(st.Deleted));
-                    }
-                }
-            }
+                err = GuardedFs.Walk(root, rootFinal, cancelled, wc, onFile, onSubdir);
+                if (err == Native.ERROR_ACCESS_DENIED) st.RootDenied = true;
+                else if (err != 0 && err != Native.ERROR_FILE_NOT_FOUND) st.Errors++;
+                st.Links += wc.Links; st.Escaped += wc.Escaped; st.UnreadableDirs += wc.UnreadableDirs; st.Errors += wc.Errors;
 
-            if (delete && !cancelled())
-            {
-                for (int i = dirs.Count - 1; i >= 0; i--)
+                if (delete && !cancelled())
                 {
-                    long lw = dirs[i].Value;
-                    if (lw != 0 && lw > cutoff) continue;       // свіжу папку (її може використовувати програма) не чіпаємо
-                    RemoveDirectoryW(Native.LongPath(dirs[i].Key.TrimEnd('\\')));   // не вдасться, якщо не порожня — і добре
+                    // Батьківські папки записано раніше за вкладені, тож з кінця — спершу найглибші.
+                    // Вік — за часами з переліку (до видалення файлів): свіжу папку (її може використовувати програма) не чіпаємо.
+                    for (int i = dirs.Count - 1; i >= 0; i--)
+                    {
+                        var d = dirs[i];
+                        if (!GuardedFs.IsOld(d.Creation, 0, d.E.LastWrite, cutoff)) continue;
+                        GuardedFs.RemoveEmptyDir(dirPaths[i], rootFinal, d.Creation);   // непорожня лишиться — і добре
+                    }
                 }
             }
         }
 
-        static bool DeleteOne(string full, SweepStats st)
+        static void Count(GuardedFs.Outcome o, SweepStats st)
         {
-            string lp = Native.LongPath(full);
-            if (DeleteFileW(lp)) return true;
-            int err = Marshal.GetLastWin32Error();
-            if (err == Native.ERROR_FILE_NOT_FOUND || err == Native.ERROR_PATH_NOT_FOUND) return false;
-            if (err == Native.ERROR_ACCESS_DENIED)
+            switch (o)
             {
-                // Можливо, лише атрибут «тільки читання»
-                SetFileAttributesW(lp, Native.ATTR_NORMAL);
-                if (DeleteFileW(lp)) return true;
-                err = Marshal.GetLastWin32Error();
+                case GuardedFs.Outcome.Deleted: st.Deleted++; break;
+                case GuardedFs.Outcome.Busy: st.Skipped++; break;
+                case GuardedFs.Outcome.Recent: st.Recent++; break;   // поки обходили, файл оновився
+                case GuardedFs.Outcome.Link: st.Links++; break;
+                case GuardedFs.Outcome.Escaped: st.Escaped++; break;
+                case GuardedFs.Outcome.Error: st.Errors++; break;
             }
-            if (err == 32 || err == 33 || err == Native.ERROR_ACCESS_DENIED) st.Skipped++;   // зайнятий / немає доступу
-            else st.Errors++;
-            return false;
+        }
+
+        /// <summary>Окремий файл (MEMORY.DMP, hiberfil.sys): розмір — з переліку батьківської папки, видалення — через дескриптор
+        /// з перевіркою, що відкрито саме цей файл (справжній шлях збігається), а не щось за підміненою папкою.</summary>
+        static void SweepFile(string target, bool delete, long cutoff, SweepStats st, HashSet<long> seen)
+        {
+            string full;
+            try { full = Path.GetFullPath(target); } catch (Exception) { st.Errors++; return; }
+            string parent = Path.GetDirectoryName(full), name = Path.GetFileName(full);
+            if (string.IsNullOrEmpty(parent) || string.IsNullOrEmpty(name)) return;
+            var entries = new List<DirEntry>();
+            int err = Native.ReadDirectory(parent.EndsWith("\\") ? parent : parent + "\\", entries);
+            st.AnyRoot = true;
+            DirEntry e = default(DirEntry);
+            bool found = false;
+            foreach (var x in entries)
+                if (string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)) { e = x; found = true; break; }
+            if (!found)
+            {
+                if (err == Native.ERROR_ACCESS_DENIED) st.RootDenied = true;
+                return;
+            }
+            if ((e.Attributes & Native.ATTR_DIRECTORY) != 0) return;
+            if ((e.Attributes & Native.ATTR_REPARSE) != 0 && e.ReparseTag != Native.TAG_WOF) { st.Links++; return; }
+            if (seen != null && e.FileId > 0 && !seen.Add(e.FileId)) return;
+            long alloc = Compression.OnDisk(full, e);
+            st.Total += alloc; st.TotalCount++;
+
+            // Час створення й зміни — з дескриптора (у переліку FindFirstFile його немає); не вдалося — лише час запису
+            long creation = 0, change = 0;
+            using (var h = GuardedFs.Open(full, GuardedFs.READ_ATTRIBUTES, GuardedFs.SHARE_ALL, false, out err))
+            {
+                long w; uint a;
+                if (h != null) GuardedFs.Basic(h, out creation, out w, out change, out a);
+            }
+            if (!GuardedFs.IsOld(creation, change, e.LastWrite, cutoff)) { st.Recent++; return; }
+            st.Cleanable += alloc; st.CleanableCount++;
+            if (!delete) return;
+
+            // Справжній шлях батьківської папки: файл має лежати саме в ній
+            string parentFinal = null;
+            using (var ph = GuardedFs.Open(parent, GuardedFs.READ_ATTRIBUTES, GuardedFs.SHARE_ALL, true, out err))
+                if (ph != null) parentFinal = GuardedFs.FinalPath(ph);
+            if (parentFinal == null) { st.Errors++; return; }
+            Count(GuardedFs.DeleteFile(full, null, GuardedFs.Join(parentFinal, name), cutoff), st);
+        }
+
+        // ───────────── Перевірка коренів категорій ─────────────
+
+        /// <summary>Чому шлях не годиться як корінь очищення (null — годиться): відносний шлях, корінь диска, а також
+        /// профіль користувача, Windows, Program Files, ProgramData, AppData, «Документи» та інші відомі папки
+        /// чи будь-який їхній предок. Захищає від TMP=D:\, порожнього %LOCALAPPDATA% тощо.</summary>
+        internal static string RootProblem(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "шлях порожній";
+            if (!GuardedFs.IsAbsolute(path)) return "шлях не абсолютний (" + path + ")";
+            string p;
+            try { p = Path.GetFullPath(path); } catch (Exception) { return "некоректний шлях (" + path + ")"; }
+            if (p.Length > 3) p = p.TrimEnd('\\');
+            string root = null;
+            try { root = Path.GetPathRoot(p); } catch (Exception) { }
+            if (string.IsNullOrEmpty(root) || string.Equals(root.Length > 3 ? root.TrimEnd('\\') : root, p, StringComparison.OrdinalIgnoreCase))
+                return "це корінь диска (" + p + ")";
+            foreach (string k in KnownFolders())
+                if (string.Equals(p, k, StringComparison.OrdinalIgnoreCase) || GuardedFs.IsUnder(k, p))
+                    return "це системна чи особиста папка або папка, що її містить (" + p + ")";
+            return null;
+        }
+
+        static List<string> KnownFolders()
+        {
+            var raw = new List<string>();
+            Environment.SpecialFolder[] sf =
+            {
+                Environment.SpecialFolder.UserProfile, Environment.SpecialFolder.Windows, Environment.SpecialFolder.System,
+                Environment.SpecialFolder.SystemX86, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86,
+                Environment.SpecialFolder.CommonProgramFiles, Environment.SpecialFolder.CommonApplicationData,
+                Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolder.ApplicationData,
+                Environment.SpecialFolder.Desktop, Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.MyDocuments,
+                Environment.SpecialFolder.MyPictures, Environment.SpecialFolder.MyMusic, Environment.SpecialFolder.MyVideos,
+                Environment.SpecialFolder.Favorites, Environment.SpecialFolder.StartMenu, Environment.SpecialFolder.Fonts,
+                Environment.SpecialFolder.CommonDocuments, Environment.SpecialFolder.CommonDesktopDirectory
+            };
+            foreach (var f in sf)
+            {
+                try { raw.Add(Environment.GetFolderPath(f)); } catch (Exception) { }
+            }
+            string[] vars = { "SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData",
+                              "ALLUSERSPROFILE", "USERPROFILE", "PUBLIC", "OneDrive", "OneDriveConsumer", "OneDriveCommercial" };
+            foreach (string v in vars) raw.Add(Environment.GetEnvironmentVariable(v));
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (GuardedFs.IsAbsolute(profile))
+            {
+                raw.Add(Path.Combine(profile, "Downloads"));
+                raw.Add(Path.GetDirectoryName(profile.TrimEnd('\\')));   // C:\Users
+            }
+            var list = new List<string>();
+            foreach (string s in raw)
+            {
+                if (!GuardedFs.IsAbsolute(s)) continue;
+                try
+                {
+                    string f = Path.GetFullPath(s);
+                    list.Add(f.Length > 3 ? f.TrimEnd('\\') : f);
+                }
+                catch (Exception) { }
+            }
+            return list;
+        }
+
+        /// <summary>Чи годиться шлях категорії: папка — RootProblem; окремий файл — лише абсолютний шлях.</summary>
+        static string PathProblem(string p)
+        {
+            if (!GuardedFs.IsAbsolute(p)) return "шлях не абсолютний (" + (string.IsNullOrEmpty(p) ? "порожній" : p) + ")";
+            if (File.Exists(p) && !Directory.Exists(p)) return null;
+            return RootProblem(p);
+        }
+
+        /// <summary>Вимикає категорію з видимим поясненням: замість очищення — лише інформація.</summary>
+        static void Disable(CleanupItem it, string why)
+        {
+            if (it.Action == CleanupAction.DeleteContents) it.Action = CleanupAction.Info;
+            it.Paths.Clear();
+            it.Exists = true;
+            it.SizeKnown = false;
+            it.Status = "вимкнено з міркувань безпеки: " + why;
         }
     }
 
@@ -604,7 +745,6 @@ namespace DiskUsage
         public bool Refused, Cancelled;
         public string Note = "";
         public long Before, After;
-        public int ExitCode = -1;
         /// <summary>Реальна економія: розмір на диску до мінус після (від'ємна — файли зросли).</summary>
         public long Saved { get { return Before - After; } }
     }
@@ -661,16 +801,22 @@ namespace DiskUsage
             return l;
         }
 
-        /// <summary>true — папку можна стискати; інакше reason пояснює чому ні.</summary>
+        /// <summary>true — папку можна стискати; інакше reason пояснює чому ні. Перевіряє і вказаний, і справжній шлях
+        /// (папка може бути junction'ом на системну).</summary>
         public static bool CheckAllowed(string dir, CompressionKind kind, out string reason)
         {
             reason = "";
             if (string.IsNullOrWhiteSpace(dir)) { reason = "Папку не вказано."; return false; }
             string d;
             try { d = Norm(dir); } catch (Exception) { reason = "Некоректний шлях."; return false; }
+            if (!GuardedFs.IsAbsolute(d)) { reason = "Некоректний шлях."; return false; }
             if (!Directory.Exists(d)) { reason = "Папку не знайдено."; return false; }
+            string fin;
+            int err;
+            using (var h = GuardedFs.OpenRoot(d, out fin, out err)) { }
+            if (fin == null) { reason = "Не вдалося відкрити папку (код " + err + ")."; return false; }
 
-            string fs = Storage.FileSystemName(d);
+            string fs = Storage.FileSystemName(fin);   // справжній шлях: junction міг вести на інший том
             if (!string.Equals(fs, "NTFS", StringComparison.OrdinalIgnoreCase))
             {
                 reason = "Стиснення підтримує лише NTFS; файлова система цього тому: " + (fs.Length == 0 ? "невідома" : fs) + ".";
@@ -678,7 +824,7 @@ namespace DiskUsage
             }
             foreach (string p in ProtectedDirs())
             {
-                if (Under(d, p) || Under(p, d))
+                if (Under(d, p) || Under(p, d) || Under(fin, p) || Under(p, fin))
                 {
                     reason = "Системні папки (Windows, Program Files) і корінь системного диска стискати не можна: " +
                              "це уповільнить систему й може зламати оновлення. Для системних файлів є штатний CompactOS (compact /compactOS:always).";
@@ -688,7 +834,7 @@ namespace DiskUsage
             if (kind == CompressionKind.Ntfs)
             {
                 long cl; double free;
-                if (Storage.ClusterInfo(d, out cl, out free) && cl > 4096)
+                if (Storage.ClusterInfo(fin, out cl, out free) && cl > 4096)
                 {
                     reason = "Класичне стиснення NTFS не працює на томах із кластером більшим за 4 КБ (тут " + Display.Size(cl) +
                              "). Оберіть XPRESS або LZX.";
@@ -706,25 +852,30 @@ namespace DiskUsage
             return Native.OnDiskSize(fullPath, e);
         }
 
-        /// <summary>Сума розміру на диску (Allocated) усіх файлів папки, без reparse point.</summary>
+        /// <summary>Обходить файли папки тим самим перевіреним обходом, що й стиснення (GuardedFs.Walk): без посилань
+        /// і без того, що через підміну опинилося поза папкою. false — корінь не вдалося відкрити.</summary>
+        static bool WalkFiles(string dir, Func<bool> cancelled, WalkCounters wc, Action<string, GuardedEntry> onFile,
+                              Action<string, GuardedEntry> onSubdir, out string rootFinal)
+        {
+            int err;
+            using (var root = GuardedFs.OpenRoot(dir, out rootFinal, out err))
+            {
+                if (root == null) return false;
+                GuardedFs.Walk(root, rootFinal, cancelled, wc, onFile, onSubdir);
+                return true;
+            }
+        }
+
+        /// <summary>Сума розміру на диску (Allocated) усіх файлів папки — того самого набору, який обробляє стиснення.</summary>
         public static long MeasureAllocation(string dir, Func<bool> cancelled, out long files)
         {
             long total = 0, count = 0;
-            var stack = new Stack<string>();
-            stack.Push(dir.EndsWith("\\") ? dir : dir + "\\");
-            var entries = new List<DirEntry>();
-            while (stack.Count > 0 && !cancelled())
+            string fin;
+            WalkFiles(dir, cancelled, new WalkCounters(), delegate(string d, GuardedEntry e)
             {
-                string path = stack.Pop();
-                entries.Clear();
-                Native.ReadDirectory(path, entries);
-                foreach (var e in entries)
-                {
-                    if ((e.Attributes & Native.ATTR_REPARSE) != 0) continue;
-                    if ((e.Attributes & Native.ATTR_DIRECTORY) != 0) stack.Push(path + e.Name + "\\");
-                    else { total += OnDisk(path + e.Name, e); count++; }
-                }
-            }
+                total += OnDisk(GuardedFs.Join(d, e.E.Name), e.E);
+                count++;
+            }, null, out fin);
             files = count;
             return total;
         }
@@ -748,43 +899,35 @@ namespace DiskUsage
             var cand = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var seenEligible = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var rnd = new Random(12345);
-            var stack = new Stack<string>();
-            stack.Push(dir.EndsWith("\\") ? dir : dir + "\\");
-            var entries = new List<DirEntry>();
             long tick = 0;
-            while (stack.Count > 0 && !cancelled())
+            string rootFinal;
+            WalkFiles(dir, cancelled, new WalkCounters(), delegate(string path, GuardedEntry ge)
             {
-                string path = stack.Pop();
-                entries.Clear();
-                Native.ReadDirectory(path, entries);
-                foreach (var e in entries)
+                DirEntry e = ge.E;
+                string full = GuardedFs.Join(path, e.Name);
+                long onDisk = OnDisk(full, e);
+                est.Files++; est.TotalLogical += e.Logical; est.TotalAllocated += onDisk;
+                string ext = ExtOfName(e.Name);
+
+                ExtEstimate x;
+                if (!est.ByExt.TryGetValue(ext, out x))
                 {
-                    if ((e.Attributes & Native.ATTR_REPARSE) != 0) continue;
-                    if ((e.Attributes & Native.ATTR_DIRECTORY) != 0) { stack.Push(path + e.Name + "\\"); continue; }
-                    long onDisk = OnDisk(path + e.Name, e);
-                    est.Files++; est.TotalLogical += e.Logical; est.TotalAllocated += onDisk;
-                    string ext = ExtOfName(e.Name);
-                    
-                    ExtEstimate x;
-                    if (!est.ByExt.TryGetValue(ext, out x))
-                    {
-                        x = new ExtEstimate { Ext = ext, KnownIncompressible = Incompressible.Contains(ext) };
-                        est.ByExt[ext] = x;
-                    }
-                    x.Count++; x.Logical += e.Logical; x.Allocated += onDisk;
-                    bool compressed = (e.Attributes & ATTR_COMPRESSED) != 0;
-                    if (compressed || (e.Allocated == 0 && onDisk > 0 && onDisk < e.Logical)) { est.AlreadyCompressedAllocated += onDisk; continue; }
-                    if (onDisk <= cluster || e.Logical < 4096) continue;   // менше кластера — нема що вигравати
-                    x.EligibleCount++; x.EligibleLogical += e.Logical; x.EligibleAllocated += onDisk;
-                    if (x.KnownIncompressible) continue;
-                    List<string> l;
-                    if (!cand.TryGetValue(ext, out l)) { l = new List<string>(); cand[ext] = l; seenEligible[ext] = 0; }
-                    int n = ++seenEligible[ext];
-                    if (l.Count < CandidatesPerExt) l.Add(path + e.Name);
-                    else { int j = rnd.Next(n); if (j < CandidatesPerExt) l[j] = path + e.Name; }
-                    if ((++tick % 2000) == 0) progress("Аналіз: " + Display.Num(est.Files) + " файлів");
+                    x = new ExtEstimate { Ext = ext, KnownIncompressible = Incompressible.Contains(ext) };
+                    est.ByExt[ext] = x;
                 }
-            }
+                x.Count++; x.Logical += e.Logical; x.Allocated += onDisk;
+                if ((++tick % 2000) == 0) progress("Аналіз: " + Display.Num(est.Files) + " файлів");
+                bool compressed = (e.Attributes & ATTR_COMPRESSED) != 0;
+                if (compressed || (e.Allocated == 0 && onDisk > 0 && onDisk < e.Logical)) { est.AlreadyCompressedAllocated += onDisk; return; }
+                if (onDisk <= cluster || e.Logical < 4096) return;   // менше кластера — нема що вигравати
+                x.EligibleCount++; x.EligibleLogical += e.Logical; x.EligibleAllocated += onDisk;
+                if (x.KnownIncompressible) return;
+                List<string> l;
+                if (!cand.TryGetValue(ext, out l)) { l = new List<string>(); cand[ext] = l; seenEligible[ext] = 0; }
+                int n = ++seenEligible[ext];
+                if (l.Count < CandidatesPerExt) l.Add(full);
+                else { int j = rnd.Next(n); if (j < CandidatesPerExt) l[j] = full; }
+            }, null, out rootFinal);
             if (cancelled()) { est.Cancelled = true; est.Note = "Скасовано."; return est; }
 
             // Прохід 2: вибірка за розширеннями, найбільш «вагомі» (за розміром) першими
@@ -871,17 +1014,122 @@ namespace DiskUsage
             public override void Write(byte[] b, int o, int c) { len += c; }
         }
 
-        // ───────────── Стиснення / розпакування через compact.exe ─────────────
+        // ───────────── Стиснення / розпакування (FSCTL через перевірені дескриптори) ─────────────
+        // Раніше тут був compact.exe /s: він сам обходить дерево й заходить у junction (перевірявся лише корінь), а корінь
+        // диска в /s:"Q:\" ламав лапки. Тепер обходимо самі (GuardedFs.Walk) і стискаємо кожен файл через його дескриптор,
+        // відкритий без переходу за посиланням і перевірений на розташування під коренем.
 
-        static string ExeSwitch(CompressionKind k)
+        const uint FSCTL_SET_COMPRESSION = 0x9C040, FSCTL_SET_EXTERNAL_BACKING = 0x9030C, FSCTL_DELETE_EXTERNAL_BACKING = 0x90314;
+        const int ERROR_OBJECT_NOT_EXTERNALLY_BACKED = 342, ERROR_COMPRESSION_NOT_BENEFICIAL = 344;
+        const int RESULT_LINK = -2, RESULT_ESCAPED = -3, RESULT_NOT_BENEFICIAL = -4, RESULT_ALREADY = -5;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inSize, IntPtr outBuf, int outSize,
+                                           out int returned, IntPtr overlapped);
+
+        static int Ioctl(SafeFileHandle h, uint code, byte[] input)
         {
-            switch (k)
+            int ret;
+            if (DeviceIoControl(h, code, input, input == null ? 0 : input.Length, IntPtr.Zero, 0, out ret, IntPtr.Zero)) return 0;
+            return Marshal.GetLastWin32Error();
+        }
+
+        /// <summary>COMPRESSION_FORMAT_NONE (0) або COMPRESSION_FORMAT_DEFAULT (1).</summary>
+        static int SetNtfsCompression(SafeFileHandle h, bool on)
+        {
+            return Ioctl(h, FSCTL_SET_COMPRESSION, new byte[] { (byte)(on ? 1 : 0), 0 });
+        }
+
+        /// <summary>WOF_EXTERNAL_INFO {Version 1, Provider 2 = FILE} + FILE_PROVIDER_EXTERNAL_INFO_V1 {Version 1, Algorithm, Flags 0}.</summary>
+        static int SetWof(SafeFileHandle h, CompressionKind k)
+        {
+            int algo = k == CompressionKind.Xpress4K ? 0 : k == CompressionKind.Lzx ? 1 : k == CompressionKind.Xpress8K ? 2 : 3;
+            var b = new byte[20];
+            b[0] = 1; b[4] = 2; b[8] = 1; b[12] = (byte)algo;
+            return Ioctl(h, FSCTL_SET_EXTERNAL_BACKING, b);
+        }
+
+        /// <summary>Стискає або розпаковує один файл. 0 — гаразд; RESULT_* або код Win32.</summary>
+        static int ProcessFile(string path, string rootFinal, CompressionKind kind, bool decompress)
+        {
+            // Спершу дескриптор лише для атрибутів (не конфліктує з чужими відкриттями): перевіряємо, що це не посилання
+            // і що файл під коренем. Робочий дескриптор — ReOpenFile того самого об'єкта.
+            int err;
+            SafeFileHandle hv = GuardedFs.Open(path, GuardedFs.READ_ATTRIBUTES, GuardedFs.SHARE_ALL, false, out err);
+            if (hv == null) return err;
+            using (hv)
             {
-                case CompressionKind.Xpress4K: return " /exe:xpress4k";
-                case CompressionKind.Xpress8K: return " /exe:xpress8k";
-                case CompressionKind.Xpress16K: return " /exe:xpress16k";
-                case CompressionKind.Lzx: return " /exe:lzx";
-                default: return "";
+                uint a, t;
+                if (!GuardedFs.TagInfo(hv, out a, out t)) return Marshal.GetLastWin32Error();
+                if ((a & Native.ATTR_DIRECTORY) != 0) return RESULT_LINK;
+                if ((a & Native.ATTR_REPARSE) != 0 && t != Native.TAG_WOF) return RESULT_LINK;
+                if (!GuardedFs.IsUnder(GuardedFs.FinalPath(hv), rootFinal)) return RESULT_ESCAPED;
+                bool ntfsCompressed = (a & ATTR_COMPRESSED) != 0;
+                if (!decompress && kind == CompressionKind.Ntfs && ntfsCompressed) return RESULT_ALREADY;
+
+                // FSCTL_SET_COMPRESSION вимагає запису даних; WOF і його зняття обходяться читанням.
+                // Атрибут «тільки читання» на час операції знімаємо й потім повертаємо (як compact).
+                bool ntfsOp = decompress ? ntfsCompressed : (kind == CompressionKind.Ntfs || ntfsCompressed);
+                SafeFileHandle wa = null;
+                try
+                {
+                    if (ntfsOp && (a & 0x1) != 0)
+                    {
+                        wa = GuardedFs.ReOpen(hv, GuardedFs.READ_ATTRIBUTES | GuardedFs.WRITE_ATTRIBUTES, GuardedFs.SHARE_ALL, out err);
+                        if (wa == null) return err;
+                        if (!GuardedFs.SetAttributes(wa, a & ~0x1u)) return Marshal.GetLastWin32Error();
+                    }
+                    // Чужий запис під час стиснення не допускаємо: спільний доступ — лише читання й видалення
+                    uint access = GuardedFs.READ_DATA | GuardedFs.READ_ATTRIBUTES | (ntfsOp ? GuardedFs.WRITE_DATA : 0);
+                    SafeFileHandle h = GuardedFs.ReOpen(hv, access, GuardedFs.SHARE_READ | GuardedFs.SHARE_DELETE, out err);
+                    if (h == null && !ntfsOp)
+                        h = GuardedFs.ReOpen(hv, access | GuardedFs.WRITE_DATA, GuardedFs.SHARE_READ | GuardedFs.SHARE_DELETE, out err);
+                    if (h == null) return err;
+                    using (h) return Apply(h, kind, decompress, ntfsCompressed);
+                }
+                finally
+                {
+                    if (wa != null) { GuardedFs.SetAttributes(wa, a); wa.Dispose(); }
+                }
+            }
+        }
+
+        static int Apply(SafeFileHandle h, CompressionKind kind, bool decompress, bool ntfsCompressed)
+        {
+            if (decompress)
+            {
+                int r = Ioctl(h, FSCTL_DELETE_EXTERNAL_BACKING, null);
+                if (r != 0 && r != ERROR_OBJECT_NOT_EXTERNALLY_BACKED) return r;
+                return ntfsCompressed ? SetNtfsCompression(h, false) : 0;
+            }
+            if (kind == CompressionKind.Ntfs)
+            {
+                Ioctl(h, FSCTL_DELETE_EXTERNAL_BACKING, null);   // файл міг бути стиснений WOF; не був — байдуже
+                return SetNtfsCompression(h, true);
+            }
+            if (ntfsCompressed)
+            {
+                int r = SetNtfsCompression(h, false);
+                if (r != 0) return r;
+            }
+            int w = SetWof(h, kind);
+            return w == ERROR_COMPRESSION_NOT_BENEFICIAL ? RESULT_NOT_BENEFICIAL : w;
+        }
+
+        /// <summary>Атрибут «стискати нові файли» для папки (лише класичне NTFS; так робив і compact /s).</summary>
+        static void ProcessDir(string path, string rootFinal, bool allowRoot, bool on)
+        {
+            int err;
+            using (SafeFileHandle h = GuardedFs.Open(path, GuardedFs.READ_DATA | GuardedFs.WRITE_DATA | GuardedFs.READ_ATTRIBUTES,
+                                                     GuardedFs.SHARE_ALL, false, out err))
+            {
+                if (h == null) return;
+                uint a, t;
+                if (!GuardedFs.TagInfo(h, out a, out t) || (a & Native.ATTR_DIRECTORY) == 0 || (a & Native.ATTR_REPARSE) != 0) return;
+                string fin = GuardedFs.FinalPath(h);
+                bool inside = GuardedFs.IsUnder(fin, rootFinal) || (allowRoot && string.Equals(fin, rootFinal, StringComparison.OrdinalIgnoreCase));
+                if (!inside) return;
+                if (((a & ATTR_COMPRESSED) != 0) != on) SetNtfsCompression(h, on);
             }
         }
 
@@ -890,7 +1138,7 @@ namespace DiskUsage
             return Run(dir, kind, false, cancelled, progress);
         }
 
-        /// <summary>Знімає стиснення: і класичне NTFS, і XPRESS/LZX (два проходи compact /u).</summary>
+        /// <summary>Знімає стиснення: і класичне NTFS, і XPRESS/LZX.</summary>
         public static CompressResult Decompress(string dir, Func<bool> cancelled, Action<string> progress)
         {
             return Run(dir, CompressionKind.Xpress8K, true, cancelled, progress);
@@ -905,21 +1153,55 @@ namespace DiskUsage
             if (!CheckAllowed(dir, decompress ? CompressionKind.Xpress8K : kind, out reason))
             { res.Refused = true; res.Note = reason; return res; }
 
-            string d = Norm(dir);   // без «\» наприкінці, інакше «"C:\x\"» екранує лапку
+            string d = Norm(dir);
             long files;
             progress("Вимірювання розміру до операції");
             res.Before = MeasureAllocation(d, cancelled, out files);
             if (cancelled()) { res.Cancelled = true; res.Note = "Скасовано до початку."; return res; }
 
-            string common = " /s:\"" + d + "\" /i /a /q";
-            bool ok = true;
-            if (decompress)
+            string what = decompress ? "Розпакування" : "Стиснення";
+            bool dirAttr = decompress || kind == CompressionKind.Ntfs;
+            long done = 0, busy = 0, notBeneficial = 0, already = 0, errors = 0, escaped = 0;
+            int lastError = 0;
+            var wc = new WalkCounters();
+            string rootFinal = null;
+            var sw = Stopwatch.StartNew();
+            int lastTick = Environment.TickCount - 1000;
+            bool opened;
             {
-                ok = RunCompact("/u" + common, cancelled, progress, "Розпакування", res);
-                if (ok && !cancelled()) ok = RunCompact("/u" + common + " /exe", cancelled, progress, "Розпакування (XPRESS/LZX)", res);
+                int err;
+                using (var root = GuardedFs.OpenRoot(d, out rootFinal, out err))
+                {
+                    opened = root != null;
+                    if (opened)
+                    {
+                        string rf = rootFinal;
+                        GuardedFs.Walk(root, rf, cancelled, wc, delegate(string path, GuardedEntry e)
+                        {
+                            if (cancelled()) return;
+                            int r = ProcessFile(GuardedFs.Join(path, e.E.Name), rf, kind, decompress);
+                            if (r == 0) done++;
+                            else if (r == RESULT_NOT_BENEFICIAL) notBeneficial++;
+                            else if (r == RESULT_ALREADY) already++;
+                            else if (r == RESULT_LINK) wc.Links++;
+                            else if (r == RESULT_ESCAPED) escaped++;
+                            else if (r == Native.ERROR_FILE_NOT_FOUND || r == Native.ERROR_PATH_NOT_FOUND) { }
+                            else if (r == Native.ERROR_ACCESS_DENIED || r == GuardedFs.ERROR_SHARING_VIOLATION || r == GuardedFs.ERROR_LOCK_VIOLATION) busy++;
+                            else { errors++; lastError = r; }
+                            int now = Environment.TickCount;
+                            if (unchecked(now - lastTick) >= 250)
+                            {
+                                lastTick = now;
+                                progress(what + "… " + Display.Num(done + notBeneficial + already) + " файлів, " + (int)sw.Elapsed.TotalSeconds + " с");
+                            }
+                        }, dirAttr ? (Action<string, GuardedEntry>)delegate(string path, GuardedEntry e)
+                        {
+                            if (!cancelled()) ProcessDir(GuardedFs.Join(path, e.E.Name), rf, false, !decompress);
+                        } : null);
+                        if (dirAttr && !cancelled()) ProcessDir(rf, rf, true, !decompress);
+                    }
+                }
             }
-            else
-                ok = RunCompact("/c" + common + ExeSwitch(kind), cancelled, progress, "Стиснення", res);
 
             res.Cancelled = cancelled();
             progress("Вимірювання розміру після операції");
@@ -930,53 +1212,401 @@ namespace DiskUsage
             sb.Append("На диску було " + Display.Size(res.Before) + ", стало " + Display.Size(res.After) + ", ");
             sb.Append(res.Saved >= 0 ? "звільнено " + Display.Size(res.Saved) : "додатково зайнято " + Display.Size(-res.Saved));
             sb.Append(".");
-            if (!ok) sb.Append(" compact.exe не вдалося запустити або він завершився з помилкою (код " + res.ExitCode + ").");
+            if (!opened) sb.Append(" Не вдалося відкрити папку.");
+            sb.Append(" Оброблено файлів: " + Display.Num(done) + ".");
+            if (already > 0) sb.Append(" Уже стиснені: " + Display.Num(already) + ".");
+            if (notBeneficial > 0) sb.Append(" Без виграшу (лишено як є): " + Display.Num(notBeneficial) + ".");
+            if (busy > 0) sb.Append(" Пропущено (зайняті або немає доступу): " + Display.Num(busy) + ".");
+            if (wc.Links > 0) sb.Append(" Посилань (junction/symlink) не чіпали: " + Display.Num(wc.Links) + ".");
+            if (escaped + wc.Escaped > 0) sb.Append(" Не чіпали через підміну шляху (об'єкт опинився поза папкою): " + Display.Num(escaped + wc.Escaped) + ".");
+            if (wc.UnreadableDirs > 0) sb.Append(" Папок без доступу: " + Display.Num(wc.UnreadableDirs) + ".");
+            if (errors + wc.Errors > 0) sb.Append(" Помилок: " + Display.Num(errors + wc.Errors) + (lastError != 0 ? " (остання — код " + lastError + ")" : "") + ".");
             if (res.Cancelled) sb.Append(" Скасовано: частину файлів уже оброблено.");
             if (!decompress && res.Saved <= 0 && !res.Cancelled) sb.Append(" Виграшу немає: дані, схоже, вже стиснені.");
             res.Note = sb.ToString();
             return res;
         }
+    }
 
-        static bool RunCompact(string args, Func<bool> cancelled, Action<string> progress, string what, CompressResult res)
+    // ───────────────────────────── Обхід і зміни лише через перевірені дескриптори ─────────────────────────────
+
+    /// <summary>Запис папки, прочитаний через дескриптор: поля DirEntry плюс час створення й зміни метаданих.</summary>
+    struct GuardedEntry
+    {
+        public DirEntry E;
+        public long Creation, Change;
+
+        public bool IsDir { get { return (E.Attributes & Native.ATTR_DIRECTORY) != 0; } }
+
+        /// <summary>Reparse point (junction, symlink, точка монтування тощо). Файл, стиснений WOF, — звичайний файл.</summary>
+        public bool IsLink
         {
-            var psi = new ProcessStartInfo
+            get
             {
-                FileName = Path.Combine(Environment.SystemDirectory, "compact.exe"),
-                Arguments = args,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
+                if ((E.Attributes & Native.ATTR_REPARSE) == 0) return false;
+                return IsDir || E.ReparseTag != Native.TAG_WOF;
+            }
+        }
+    }
+
+    sealed class WalkCounters
+    {
+        /// <summary>Посилання (junction/symlink), у які не заходили й яких не чіпали.</summary>
+        public long Links;
+        /// <summary>Об'єкти, що на момент відкриття опинилися поза коренем (підміна шляху посиланням).</summary>
+        public long Escaped;
+        public long UnreadableDirs, Errors;
+    }
+
+    /// <summary>Обхід дерева і зміни файлів без TOCTOU: кожну папку й кожен файл відкриваємо без переходу за reparse point
+    /// (FILE_FLAG_OPEN_REPARSE_POINT), перевіряємо через дескриптор, що це не посилання і що справжній шлях
+    /// (GetFinalPathNameByHandle) усе ще лежить під коренем, і лише тоді читаємо чи змінюємо — через той самий дескриптор.
+    /// Підміна папки на junction між переліком і дією дає або посилання (не чіпаємо), або шлях поза коренем (не чіпаємо).</summary>
+    static class GuardedFs
+    {
+        public const uint READ_DATA = 0x1, WRITE_DATA = 0x2, READ_ATTRIBUTES = 0x80, WRITE_ATTRIBUTES = 0x100, DELETE = 0x10000;
+        const uint SYNCHRONIZE = 0x100000;
+        public const uint SHARE_READ = 0x1, SHARE_DELETE = 0x4, SHARE_ALL = 0x7;
+        const uint OPEN_REPARSE_POINT = 0x00200000, BACKUP_SEMANTICS = 0x02000000;
+        const int FileBasicInfo = 0, FileDispositionInfo = 4, FileAttributeTagInfo = 9,
+                  FileIdBothDirectoryInfo = 10, FileFullDirectoryInfo = 14, FileDispositionInfoEx = 21;
+        const int BufSize = 64 * 1024;
+        public const int ERROR_SHARING_VIOLATION = 32, ERROR_LOCK_VIOLATION = 33;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int infoClass, IntPtr buffer, uint size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle h, int infoClass, IntPtr buffer, uint size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder path, uint size, uint flags);
+
+        /// <summary>Повний шлях з літерою диска або UNC (а не «C:x» чи відносний).</summary>
+        public static bool IsAbsolute(string p)
+        {
+            if (string.IsNullOrEmpty(p)) return false;
+            if (p.StartsWith(@"\\")) return p.Length > 2;
+            return p.Length >= 3 && char.IsLetter(p[0]) && p[1] == ':' && p[2] == '\\';
+        }
+
+        /// <summary>child лежить усередині root (строго, не збігається з ним); без урахування регістру.</summary>
+        public static bool IsUnder(string child, string root)
+        {
+            if (child == null || root == null) return false;
+            string r = root.TrimEnd('\\') + "\\";
+            return child.Length > r.Length && child.StartsWith(r, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string Join(string dir, string name)
+        {
+            return dir.EndsWith("\\") ? dir + name : dir + "\\" + name;
+        }
+
+        /// <summary>Відкриває файл чи папку. follow = false — не переходити за reparse point останньої ланки шляху.
+        /// null — не вдалося, err — код Win32.</summary>
+        public static SafeFileHandle Open(string path, uint access, uint share, bool follow, out int err)
+        {
+            SafeFileHandle h = Native.CreateFileW(Native.LongPath(path), access | SYNCHRONIZE, share, IntPtr.Zero, Native.OPEN_EXISTING,
+                                                  BACKUP_SEMANTICS | (follow ? 0 : OPEN_REPARSE_POINT), IntPtr.Zero);
+            if (!h.IsInvalid) { err = 0; return h; }
+            err = Marshal.GetLastWin32Error();
+            h.Dispose();
+            return null;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern SafeFileHandle ReOpenFile(SafeFileHandle h, uint access, uint share, uint flags);
+
+        /// <summary>Ще один дескриптор того самого вже відкритого (і перевіреного) об'єкта — шлях повторно не розбирається.</summary>
+        public static SafeFileHandle ReOpen(SafeFileHandle h, uint access, uint share, out int err)
+        {
+            SafeFileHandle r = ReOpenFile(h, access | SYNCHRONIZE, share, BACKUP_SEMANTICS | OPEN_REPARSE_POINT);
+            if (!r.IsInvalid) { err = 0; return r; }
+            err = Marshal.GetLastWin32Error();
+            r.Dispose();
+            return null;
+        }
+
+        /// <summary>Змінює звичайні атрибути (тільки читання, прихований…) через дескриптор із WRITE_ATTRIBUTES; часи не чіпає.</summary>
+        public static bool SetAttributes(SafeFileHandle h, uint attrs)
+        {
+            const uint Settable = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000;   // READONLY HIDDEN SYSTEM ARCHIVE TEMPORARY OFFLINE NOT_CONTENT_INDEXED
+            attrs &= Settable;
+            if (attrs == 0) attrs = Native.ATTR_NORMAL;
+            IntPtr b = Marshal.AllocHGlobal(40);
             try
             {
-                using (var p = new Process { StartInfo = psi })
+                for (int i = 0; i < 40; i += 4) Marshal.WriteInt32(b, i, 0);   // нульові часи — «не змінювати»
+                Marshal.WriteInt32(b, 32, (int)attrs);
+                return SetFileInformationByHandle(h, FileBasicInfo, b, 40);
+            }
+            finally { Marshal.FreeHGlobal(b); }
+        }
+
+        public static bool TagInfo(SafeFileHandle h, out uint attrs, out uint tag)
+        {
+            attrs = 0; tag = 0;
+            IntPtr b = Marshal.AllocHGlobal(8);
+            try
+            {
+                if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, b, 8)) return false;
+                attrs = (uint)Marshal.ReadInt32(b, 0);
+                tag = (uint)Marshal.ReadInt32(b, 4);
+                return true;
+            }
+            finally { Marshal.FreeHGlobal(b); }
+        }
+
+        /// <summary>Час створення, запису, зміни метаданих (FILETIME UTC) і атрибути — з дескриптора.</summary>
+        public static bool Basic(SafeFileHandle h, out long creation, out long write, out long change, out uint attrs)
+        {
+            creation = write = change = 0; attrs = 0;
+            IntPtr b = Marshal.AllocHGlobal(40);
+            try
+            {
+                if (!GetFileInformationByHandleEx(h, FileBasicInfo, b, 40)) return false;
+                creation = Marshal.ReadInt64(b, 0);
+                write = Marshal.ReadInt64(b, 16);
+                change = Marshal.ReadInt64(b, 24);
+                attrs = (uint)Marshal.ReadInt32(b, 32);
+                return true;
+            }
+            finally { Marshal.FreeHGlobal(b); }
+        }
+
+        /// <summary>Справжній шлях відкритого об'єкта (посилання розкрито) без префікса \\?\ і без «\» наприкінці; null — не вдалося.</summary>
+        public static string FinalPath(SafeFileHandle h)
+        {
+            var sb = new StringBuilder(520);
+            uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+            if (n == 0) return null;
+            if (n >= sb.Capacity)
+            {
+                sb = new StringBuilder((int)n + 2);
+                n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+                if (n == 0 || n >= sb.Capacity) return null;
+            }
+            string p = sb.ToString(0, (int)n);
+            if (p.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) p = @"\\" + p.Substring(8);
+            else if (p.StartsWith(@"\\?\") && p.Length >= 6 && p[5] == ':') p = p.Substring(4);
+            if (p.Length > 3) p = p.TrimEnd('\\');
+            return p;
+        }
+
+        /// <summary>Читає вміст папки через уже відкритий дескриптор. 0 або код Win32.</summary>
+        public static int List(SafeFileHandle h, List<GuardedEntry> entries)
+        {
+            IntPtr buf = Marshal.AllocHGlobal(BufSize);
+            try
+            {
+                int cls = FileIdBothDirectoryInfo;
+                bool first = true;
+                while (true)
                 {
-                    DataReceivedEventHandler drain = delegate { };   // вивід не розбираємо (локалізований), лише спорожнюємо канал
-                    p.OutputDataReceived += drain; p.ErrorDataReceived += drain;
-                    p.Start();
-                    p.BeginOutputReadLine(); p.BeginErrorReadLine();
-                    var sw = Stopwatch.StartNew();
-                    while (!p.WaitForExit(250))
+                    if (!GetFileInformationByHandleEx(h, cls, buf, BufSize))
                     {
-                        if (cancelled())
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == Native.ERROR_NO_MORE_FILES) return 0;
+                        // ФС не знає FileIdBothDirectoryInfo — беремо клас без FileId
+                        if (first && cls == FileIdBothDirectoryInfo && (err == 1 || err == 50 || err == 87 || err == 124))
                         {
-                            try { p.Kill(); } catch (Exception) { }
-                            p.WaitForExit(5000);
-                            return false;
+                            cls = FileFullDirectoryInfo;
+                            continue;
                         }
-                        progress(what + "… " + (int)sw.Elapsed.TotalSeconds + " с");
+                        return err;
                     }
-                    p.WaitForExit();   // дочекатися спорожнення потоків виводу
-                    res.ExitCode = p.ExitCode;
-                    return p.ExitCode == 0;
+                    first = false;
+                    Parse(buf, cls == FileIdBothDirectoryInfo, entries);
                 }
             }
-            catch (Exception ex)
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+
+        // FILE_ID_BOTH_DIR_INFO і FILE_FULL_DIR_INFO збігаються до EaSize; ім'я — з 104 і з 68 відповідно
+        static void Parse(IntPtr buf, bool idBoth, List<GuardedEntry> entries)
+        {
+            int offset = 0;
+            while (true)
             {
-                res.Note = "Не вдалося запустити compact.exe: " + ex.Message;
-                return false;
+                IntPtr p = buf + offset;
+                int next = Marshal.ReadInt32(p, 0);
+                int nameBytes = Marshal.ReadInt32(p, 60);
+                string name = Marshal.PtrToStringUni(p + (idBoth ? 104 : 68), nameBytes / 2);
+                if (name != "." && name != "..")
+                {
+                    var e = new GuardedEntry
+                    {
+                        Creation = Marshal.ReadInt64(p, 8),
+                        Change = Marshal.ReadInt64(p, 32)
+                    };
+                    e.E = new DirEntry
+                    {
+                        Name = name,
+                        LastWrite = Marshal.ReadInt64(p, 24),
+                        Logical = Marshal.ReadInt64(p, 40),
+                        Allocated = Marshal.ReadInt64(p, 48),
+                        Attributes = (uint)Marshal.ReadInt32(p, 56),
+                        ReparseTag = (uint)Marshal.ReadInt32(p, 64),
+                        FileId = idBoth ? Marshal.ReadInt64(p, 96) : 0
+                    };
+                    entries.Add(e);
+                }
+                if (next == 0) return;
+                offset += next;
             }
+        }
+
+        /// <summary>Відкриває корінь обходу (з переходом за посиланням: саму папку могли перенести junction'ом)
+        /// і повертає його справжній шлях. null — не вдалося (err — код Win32; ERROR_DIRECTORY, якщо це не папка).</summary>
+        public static SafeFileHandle OpenRoot(string dir, out string rootFinal, out int err)
+        {
+            rootFinal = null;
+            SafeFileHandle h = Open(dir, READ_DATA | READ_ATTRIBUTES, SHARE_ALL, true, out err);
+            if (h == null) return null;
+            uint a, t;
+            if (!TagInfo(h, out a, out t) || (a & Native.ATTR_DIRECTORY) == 0) { h.Dispose(); err = 267; return null; }
+            rootFinal = FinalPath(h);
+            if (rootFinal == null) { err = Marshal.GetLastWin32Error(); if (err == 0) err = 1; h.Dispose(); return null; }
+            return h;
+        }
+
+        /// <summary>Обходить дерево під уже відкритим коренем. onFile(папка, запис) — для файлів (разом зі стисненими WOF),
+        /// onSubdir(папка, запис) — для підпапок, які буде прочитано. Посилань не обходить і не передає.
+        /// Повертає код помилки читання самого кореня (0 — гаразд).</summary>
+        public static int Walk(SafeFileHandle rootHandle, string rootFinal, Func<bool> cancelled, WalkCounters wc,
+                               Action<string, GuardedEntry> onFile, Action<string, GuardedEntry> onSubdir)
+        {
+            var stack = new Stack<string>();
+            var entries = new List<GuardedEntry>();
+            int rootErr = List(rootHandle, entries);
+            Dispatch(rootFinal, entries, stack, wc, onFile, onSubdir);
+            while (stack.Count > 0 && !cancelled())
+            {
+                string dir = stack.Pop();
+                int err;
+                using (SafeFileHandle h = Open(dir, READ_DATA | READ_ATTRIBUTES, SHARE_ALL, false, out err))
+                {
+                    if (h == null)
+                    {
+                        if (err == Native.ERROR_ACCESS_DENIED) wc.UnreadableDirs++;
+                        else if (err != Native.ERROR_FILE_NOT_FOUND && err != Native.ERROR_PATH_NOT_FOUND) wc.Errors++;
+                        continue;
+                    }
+                    uint a, t;
+                    if (!TagInfo(h, out a, out t)) { wc.Errors++; continue; }
+                    if ((a & Native.ATTR_DIRECTORY) == 0 || (a & Native.ATTR_REPARSE) != 0) { wc.Links++; continue; }   // підмінили
+                    string fin = FinalPath(h);
+                    if (fin == null || !IsUnder(fin, rootFinal)) { wc.Escaped++; continue; }
+                    entries.Clear();
+                    err = List(h, entries);
+                    if (err != 0) { if (err == Native.ERROR_ACCESS_DENIED) wc.UnreadableDirs++; else wc.Errors++; }
+                    Dispatch(fin, entries, stack, wc, onFile, onSubdir);
+                }
+            }
+            return rootErr;
+        }
+
+        static void Dispatch(string dir, List<GuardedEntry> entries, Stack<string> stack, WalkCounters wc,
+                             Action<string, GuardedEntry> onFile, Action<string, GuardedEntry> onSubdir)
+        {
+            foreach (var e in entries)
+            {
+                if (e.IsLink) { wc.Links++; continue; }
+                if (e.IsDir)
+                {
+                    if (onSubdir != null) onSubdir(dir, e);
+                    stack.Push(Join(dir, e.E.Name));
+                    continue;
+                }
+                if (onFile != null) onFile(dir, e);
+            }
+        }
+
+        /// <summary>Файл «старий»: найновіший із часів створення, запису й зміни метаданих не пізніший за cutoff.
+        /// Невідомий час (0) — не старий. cutoff = long.MaxValue — вік не перевіряється.</summary>
+        public static bool IsOld(long creation, long change, long write, long cutoff)
+        {
+            if (cutoff == long.MaxValue) return true;
+            long newest = Math.Max(creation, Math.Max(change, write));
+            return newest > 0 && newest <= cutoff;
+        }
+
+        public enum Outcome { Deleted, Gone, Busy, Recent, Link, Escaped, Error }
+
+        /// <summary>Видаляє файл, лише якщо відкритий об'єкт — не посилання, лежить під rootFinal (або точно
+        /// дорівнює exactFinal, коли той заданий) і досі старий. Видаляє через той самий дескриптор.</summary>
+        public static Outcome DeleteFile(string path, string rootFinal, string exactFinal, long cutoff)
+        {
+            int err;
+            SafeFileHandle h = Open(path, DELETE | READ_ATTRIBUTES, SHARE_ALL, false, out err);
+            if (h == null)
+            {
+                if (err == Native.ERROR_FILE_NOT_FOUND || err == Native.ERROR_PATH_NOT_FOUND) return Outcome.Gone;
+                return IsBusy(err) ? Outcome.Busy : Outcome.Error;
+            }
+            using (h)
+            {
+                uint a, t;
+                if (!TagInfo(h, out a, out t)) return Outcome.Error;
+                if ((a & Native.ATTR_DIRECTORY) != 0) return Outcome.Link;
+                if ((a & Native.ATTR_REPARSE) != 0 && t != Native.TAG_WOF) return Outcome.Link;
+                string fin = FinalPath(h);
+                bool inside = exactFinal != null ? string.Equals(fin, exactFinal, StringComparison.OrdinalIgnoreCase) : IsUnder(fin, rootFinal);
+                if (fin == null || !inside) return Outcome.Escaped;
+                long c, w, ch; uint ba;
+                if (!Basic(h, out c, out w, out ch, out ba)) return Outcome.Error;
+                if (!IsOld(c, ch, w, cutoff)) return Outcome.Recent;
+                err = MarkForDelete(h);
+                if (err == 0) return Outcome.Deleted;
+                return IsBusy(err) ? Outcome.Busy : Outcome.Error;
+            }
+        }
+
+        /// <summary>Видаляє порожню папку, якщо це та сама папка (той самий час створення), не посилання і лежить під rootFinal.
+        /// Непорожня папка лишається (ERROR_DIR_NOT_EMPTY) — так і задумано.</summary>
+        public static bool RemoveEmptyDir(string path, string rootFinal, long expectedCreation)
+        {
+            int err;
+            using (SafeFileHandle h = Open(path, DELETE | READ_ATTRIBUTES, SHARE_ALL, false, out err))
+            {
+                if (h == null) return false;
+                uint a, t;
+                if (!TagInfo(h, out a, out t) || (a & Native.ATTR_DIRECTORY) == 0 || (a & Native.ATTR_REPARSE) != 0) return false;
+                if (!IsUnder(FinalPath(h), rootFinal)) return false;
+                long c, w, ch; uint ba;
+                if (!Basic(h, out c, out w, out ch, out ba)) return false;
+                if (expectedCreation != 0 && c != expectedCreation) return false;
+                return MarkForDelete(h) == 0;
+            }
+        }
+
+        static bool IsBusy(int err)
+        {
+            return err == Native.ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
+        }
+
+        /// <summary>Позначає відкритий об'єкт на видалення (зникне, коли закриється дескриптор). 0 або код Win32.
+        /// Спершу FileDispositionInfoEx (Windows 10 1809+): видалення в стилі POSIX і без огляду на «тільки читання»;
+        /// на старіших системах і ФС без підтримки — звичайний FileDispositionInfo.</summary>
+        static int MarkForDelete(SafeFileHandle h)
+        {
+            IntPtr b = Marshal.AllocHGlobal(4);
+            try
+            {
+                const int DISP_DELETE = 0x1, DISP_POSIX = 0x2, DISP_IGNORE_READONLY = 0x10;
+                int[] flagSets = { DISP_DELETE | DISP_POSIX | DISP_IGNORE_READONLY, DISP_DELETE | DISP_IGNORE_READONLY };
+                int err = 0;
+                foreach (int flags in flagSets)
+                {
+                    Marshal.WriteInt32(b, 0, flags);
+                    if (SetFileInformationByHandle(h, FileDispositionInfoEx, b, 4)) return 0;
+                    err = Marshal.GetLastWin32Error();
+                    if (err != 1 && err != 50 && err != 87 && err != 124) return err;   // справжня помилка, а не «клас не підтримується»
+                }
+                Marshal.WriteInt32(b, 0, 1);   // FILE_DISPOSITION_INFO { BOOLEAN DeleteFile = TRUE }
+                if (SetFileInformationByHandle(h, FileDispositionInfo, b, 1)) return 0;
+                return Marshal.GetLastWin32Error();
+            }
+            finally { Marshal.FreeHGlobal(b); }
         }
     }
 }
