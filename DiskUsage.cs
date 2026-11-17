@@ -15,11 +15,11 @@ using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using Microsoft.VisualBasic.FileIO;
+using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Disk Usage")]
 [assembly: System.Reflection.AssemblyProduct("Disk Usage")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
 
 namespace DiskUsage
 {
@@ -51,18 +51,28 @@ namespace DiskUsage
 
     // ───────────────────────────── Модель ─────────────────────────────
 
+    enum NodeKind { File, Dir, SmallFilesGroup }
+
     sealed class Node
     {
+        public const int ErrTooDeep = -1;
+        public static readonly Node[] None = new Node[0];
+
         public string Name;
         public Node Parent;
-        public bool IsDir;
-        public bool IsGroup;      // агреговані дрібні файли
-        public bool Denied;       // немає доступу
-        public long Size;
+        public NodeKind Kind;
+        public int Error;          // код Win32 при читанні папки (0 — гаразд)
+        public bool Incomplete;    // скан перервано («Стоп» або надто глибоко) тут або всередині
+        public long UnreadDirs;    // скільки папок тут і всередині не вдалося прочитати
+        public long Size;          // місце на диску (AllocationSize)
+        public long Logical;       // логічний розмір (EndOfFile)
         public long Files;
         public long Dirs;
         public DateTime Modified;
-        public Node[] Children;   // відсортовані за розміром (спадання)
+        public Node[] Children;    // відсортовані за Size (спадання)
+
+        public bool IsDir { get { return Kind == NodeKind.Dir; } }
+        public bool IsGroup { get { return Kind == NodeKind.SmallFilesGroup; } }
 
         public string FullPath
         {
@@ -75,40 +85,186 @@ namespace DiskUsage
             }
         }
 
+        /// <summary>Шлях, з яким працюють дії оболонки: група дрібних файлів — це її папка.</summary>
+        public string ShellPath { get { return IsGroup ? Parent.FullPath : FullPath; } }
+
+        /// <summary>Пояснення, чому цифри для вузла можуть бути неповними, або null.</summary>
+        public string Problem
+        {
+            get
+            {
+                if (Error == 5) return "немає доступу";
+                if (Error == ErrTooDeep) return "надто глибока вкладеність";
+                if (Error != 0) return "помилка читання, код " + Error;
+                if (Incomplete) return "не доскановано";
+                if (UnreadDirs > 0) return "не прочитано папок усередині: " + UnreadDirs.ToString("#,0");
+                return null;
+            }
+        }
+
         public bool IsUnder(Node ancestor)
         {
             for (Node a = this; a != null; a = a.Parent) if (a == ancestor) return true;
             return false;
         }
 
+        /// <summary>Вилучає вузол з дерева і віднімає його розміри від усіх предків.</summary>
+        public void Detach()
+        {
+            Parent.Children = Parent.Children.Where(c => c != this).ToArray();
+            for (Node a = Parent; a != null; a = a.Parent)
+            {
+                a.Size -= Size;
+                a.Logical -= Logical;
+                a.Files -= Files;
+                a.UnreadDirs -= UnreadDirs;
+                if (IsDir) a.Dirs -= Dirs + 1;
+                Array.Sort(a.Children, BySizeDesc);
+            }
+        }
+
         public static int BySizeDesc(Node a, Node b) { return b.Size.CompareTo(a.Size); }
+
+        public static int ByName(Node a, Node b)
+        {
+            return string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
+        }
     }
 
-    sealed class ExtStat { public long Size; public long Count; }
+    sealed class ExtCounter { public long Size; public long Count; }
 
-    sealed class ExtRow { public string Ext; public long Size; public long Count; public double Frac; }
+    sealed class ExtRow { public string Ext; public long Size; public long Count; public double Share; }
+
+    sealed class SortState
+    {
+        public int Column;
+        public bool Ascending;
+
+        public SortState(int column, bool ascending) { Column = column; Ascending = ascending; }
+
+        public void Click(int column, bool ascendingByDefault)
+        {
+            if (column == Column) Ascending = !Ascending;
+            else { Column = column; Ascending = ascendingByDefault; }
+        }
+
+        public void Apply(Node[] items, Func<int, Comparison<Node>> comparerForColumn)
+        {
+            var cmp = comparerForColumn(Column);
+            bool asc = Ascending;
+            Array.Sort(items, (a, b) => asc ? cmp(a, b) : cmp(b, a));
+        }
+    }
 
     // ───────────────────────────── WinAPI ─────────────────────────────
 
+    struct DirEntry
+    {
+        public string Name;
+        public uint Attributes;
+        public uint ReparseTag;
+        public long Logical;
+        public long Allocated;
+        public long LastWrite;
+        public long FileId;
+    }
+
     static class Native
     {
-        public const int FindExInfoBasic = 1;
-        public const int FIND_FIRST_EX_LARGE_FETCH = 2;
-        public static readonly IntPtr INVALID = new IntPtr(-1);
-
         public const uint ATTR_DIRECTORY = 0x10;
+        public const uint ATTR_NORMAL = 0x80;
         public const uint ATTR_REPARSE = 0x400;
         public const uint ATTR_OFFLINE = 0x1000;
         public const uint ATTR_RECALL_ON_OPEN = 0x40000;
         public const uint ATTR_RECALL_ON_DATA_ACCESS = 0x400000;
+        public const uint ATTR_CLOUD_ONLY = ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS;
         public const uint TAG_MOUNT_POINT = 0xA0000003;
         public const uint TAG_SYMLINK = 0xA000000C;
 
+        const int ERROR_FILE_NOT_FOUND = 2, ERROR_NO_MORE_FILES = 18;
+        static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        // ── Читання папки через GetFileInformationByHandleEx: дає і AllocationSize, і FileId за один прохід ──
+
+        const uint FILE_LIST_DIRECTORY = 0x1, FILE_SHARE_ALL = 0x7, OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        const int FileIdBothDirectoryInfo = 10;
+        const int DirBufferSize = 64 * 1024;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+                                                 uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int infoClass, IntPtr buffer, uint size);
+
+        /// <summary>Читає вміст папки (шлях закінчується на «\»). Повертає 0 або код помилки Win32;
+        /// записи, прочитані до помилки, лишаються в списку.</summary>
+        public static int ReadDirectory(string dirPath, List<DirEntry> entries)
+        {
+            using (var h = CreateFileW(LongPath(dirPath), FILE_LIST_DIRECTORY, FILE_SHARE_ALL, IntPtr.Zero,
+                                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero))
+            {
+                if (h.IsInvalid) return Marshal.GetLastWin32Error();
+                IntPtr buf = Marshal.AllocHGlobal(DirBufferSize);
+                try
+                {
+                    bool first = true;
+                    while (true)
+                    {
+                        if (!GetFileInformationByHandleEx(h, FileIdBothDirectoryInfo, buf, DirBufferSize))
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            if (err == ERROR_NO_MORE_FILES) return 0;
+                            // Файлова система не підтримує цей клас — читаємо по-старому
+                            if (first && (err == 1 || err == 50 || err == 87 || err == 124)) return ReadDirectoryLegacy(dirPath, entries);
+                            return err;
+                        }
+                        first = false;
+                        ParseIdBothDirInfo(buf, entries);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }
+
+        // Розмітка FILE_ID_BOTH_DIR_INFO (x86/x64 однакова)
+        static void ParseIdBothDirInfo(IntPtr buf, List<DirEntry> entries)
+        {
+            int offset = 0;
+            while (true)
+            {
+                IntPtr p = buf + offset;
+                int next = Marshal.ReadInt32(p, 0);
+                int nameBytes = Marshal.ReadInt32(p, 60);
+                string name = Marshal.PtrToStringUni(p + 104, nameBytes / 2);
+                if (name != "." && name != "..")
+                {
+                    entries.Add(new DirEntry
+                    {
+                        Name = name,
+                        LastWrite = Marshal.ReadInt64(p, 24),
+                        Logical = Marshal.ReadInt64(p, 40),
+                        Allocated = Marshal.ReadInt64(p, 48),
+                        Attributes = (uint)Marshal.ReadInt32(p, 56),
+                        ReparseTag = (uint)Marshal.ReadInt32(p, 64), // EaSize = тег для reparse point
+                        FileId = Marshal.ReadInt64(p, 96)
+                    });
+                }
+                if (next == 0) return;
+                offset += next;
+            }
+        }
+
+        // ── Запасний шлях: FindFirstFileEx (без AllocationSize і FileId) ──
+
         [StructLayout(LayoutKind.Sequential)]
-        public struct FILETIME { public uint Low; public uint High; }
+        struct FILETIME { public uint Low; public uint High; }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        public struct WIN32_FIND_DATA
+        struct WIN32_FIND_DATA
         {
             public uint dwFileAttributes;
             public FILETIME ftCreationTime;
@@ -122,18 +278,63 @@ namespace DiskUsage
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string cAlternateFileName;
         }
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern IntPtr FindFirstFileExW(string lpFileName, int fInfoLevelId, out WIN32_FIND_DATA lpFindFileData,
-                                                     int fSearchOp, IntPtr lpSearchFilter, int dwAdditionalFlags);
+        const int FindExInfoBasic = 1, FIND_FIRST_EX_LARGE_FETCH = 2;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATA lpFindFileData);
+        static extern IntPtr FindFirstFileExW(string lpFileName, int fInfoLevelId, out WIN32_FIND_DATA lpFindFileData,
+                                              int fSearchOp, IntPtr lpSearchFilter, int dwAdditionalFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATA lpFindFileData);
 
         [DllImport("kernel32.dll")]
-        public static extern bool FindClose(IntPtr hFindFile);
+        static extern bool FindClose(IntPtr hFindFile);
+
+        static int ReadDirectoryLegacy(string dirPath, List<DirEntry> entries)
+        {
+            WIN32_FIND_DATA fd;
+            IntPtr h = FindFirstFileExW(LongPath(dirPath) + "*", FindExInfoBasic, out fd, 0, IntPtr.Zero, FIND_FIRST_EX_LARGE_FETCH);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                int err = Marshal.GetLastWin32Error();
+                return err == ERROR_FILE_NOT_FOUND ? 0 : err;
+            }
+            try
+            {
+                do
+                {
+                    if (fd.cFileName == "." || fd.cFileName == "..") continue;
+                    long size = ((long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                    entries.Add(new DirEntry
+                    {
+                        Name = fd.cFileName,
+                        Attributes = fd.dwFileAttributes,
+                        ReparseTag = fd.dwReserved0,
+                        Logical = size,
+                        Allocated = size,
+                        LastWrite = ((long)fd.ftLastWriteTime.High << 32) | fd.ftLastWriteTime.Low
+                    });
+                } while (FindNextFileW(h, out fd));
+                int last = Marshal.GetLastWin32Error();
+                return last == ERROR_NO_MORE_FILES ? 0 : last;
+            }
+            finally
+            {
+                FindClose(h);
+            }
+        }
+
+        public static string LongPath(string p)
+        {
+            if (p.StartsWith(@"\\?\")) return p;
+            if (p.StartsWith(@"\\")) return @"\\?\UNC\" + p.Substring(2);
+            return @"\\?\" + p;
+        }
+
+        // ── Іконки оболонки ──
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        public struct SHFILEINFO
+        struct SHFILEINFO
         {
             public IntPtr hIcon;
             public int iIcon;
@@ -145,10 +346,10 @@ namespace DiskUsage
         public const uint SHGFI_ICON = 0x100, SHGFI_LARGEICON = 0x0, SHGFI_SMALLICON = 0x1, SHGFI_USEFILEATTRIBUTES = 0x10;
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-        public static extern IntPtr SHGetFileInfo(string pszPath, uint dwFileAttributes, ref SHFILEINFO psfi, uint cbFileInfo, uint uFlags);
+        static extern IntPtr SHGetFileInfo(string pszPath, uint dwFileAttributes, ref SHFILEINFO psfi, uint cbFileInfo, uint uFlags);
 
         [DllImport("user32.dll")]
-        public static extern bool DestroyIcon(IntPtr hIcon);
+        static extern bool DestroyIcon(IntPtr hIcon);
 
         public static Icon GetIcon(string path, uint attr, uint flags)
         {
@@ -160,11 +361,41 @@ namespace DiskUsage
             return ico;
         }
 
-        public static string LongPath(string p)
+        // ── Видалення в кошик ──
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct SHFILEOPSTRUCT
         {
-            if (p.StartsWith(@"\\?\")) return p;
-            if (p.StartsWith(@"\\")) return @"\\?\UNC\" + p.Substring(2);
-            return @"\\?\" + p;
+            public IntPtr hwnd;
+            public uint wFunc;
+            public string pFrom;
+            public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            public string lpszProgressTitle;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+
+        const uint FO_DELETE = 3;
+        const ushort FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_WANTNUKEWARNING = 0x4000;
+
+        /// <summary>Видаляє в кошик. Якщо об'єкт не може потрапити в кошик, оболонка спершу
+        /// попередить про безповоротне видалення (FOF_WANTNUKEWARNING).</summary>
+        public static int MoveToRecycleBin(IntPtr owner, string path, out bool aborted)
+        {
+            var op = new SHFILEOPSTRUCT
+            {
+                hwnd = owner,
+                wFunc = FO_DELETE,
+                pFrom = path + "\0",   // список має закінчуватися двома нулями
+                fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING
+            };
+            int rc = SHFileOperation(ref op);
+            aborted = op.fAnyOperationsAborted;
+            return rc;
         }
     }
 
@@ -172,14 +403,19 @@ namespace DiskUsage
 
     sealed class Scanner
     {
-        public const long BigThreshold = 1024 * 1024; // файли ≥ 1 МБ зберігаються поштучно
+        public const long BigFileThreshold = 1024 * 1024; // файли від 1 МБ зберігаються поштучно
+        const int MaxDepth = 1000;                        // захист від переповнення стеку
+        const int ParallelDepth = 3;
 
         public volatile bool Cancel;
         public volatile string Current = "";
-        public long FileCount, DirCount, Bytes, DeniedCount, CloudCount;
-        public readonly ConcurrentDictionary<string, ExtStat> Ext =
-            new ConcurrentDictionary<string, ExtStat>(StringComparer.OrdinalIgnoreCase);
+        public long FileCount, DirCount, Bytes, ErrorDirs, CloudFiles, HardlinkDuplicates, HardlinkBytes;
+        public readonly ConcurrentDictionary<string, ExtCounter> Ext =
+            new ConcurrentDictionary<string, ExtCounter>(StringComparer.OrdinalIgnoreCase);
         public readonly List<Node> BigFiles = new List<Node>();
+
+        // FileId уже врахованих файлів: жорсткі посилання рахуються один раз
+        readonly HashSet<long>[] seenIds = Enumerable.Range(0, 64).Select(i => new HashSet<long>()).ToArray();
 
         public static string ExtOf(string name)
         {
@@ -190,94 +426,103 @@ namespace DiskUsage
 
         public Node Scan(string root)
         {
-            var node = new Node { Name = root, IsDir = true };
-            string path = root.EndsWith("\\") ? root : root + "\\";
-            ScanDir(node, path, 0);
+            var node = new Node { Name = root, Kind = NodeKind.Dir };
+            ScanDir(node, root.EndsWith("\\") ? root : root + "\\", 0);
             return node;
+        }
+
+        bool FirstSighting(long fileId)
+        {
+            if (fileId == 0) return true; // ФС не дає FileId
+            var set = seenIds[(int)(fileId & 63)];
+            lock (set) return set.Add(fileId);
         }
 
         void ScanDir(Node dir, string path, int depth)
         {
             Interlocked.Increment(ref DirCount);
             Current = path;
+            dir.Children = Node.None;
+
+            if (depth > MaxDepth)
+            {
+                dir.Error = Node.ErrTooDeep;
+                dir.Incomplete = true;
+                dir.UnreadDirs = 1;
+                Interlocked.Increment(ref ErrorDirs);
+                return;
+            }
+
+            var entries = new List<DirEntry>();
+            int err = Native.ReadDirectory(path, entries);
+            if (err == 2 || err == 3) err = 0; // папку видалили під час сканування — вважаємо порожньою
+            if (err != 0)
+            {
+                dir.Error = err;
+                Interlocked.Increment(ref ErrorDirs);
+            }
 
             var subdirs = new List<Node>();
             var kids = new List<Node>();
-            long filesSize = 0, fileCount = 0, smallSize = 0, smallCount = 0;
+            long filesSize = 0, filesLogical = 0, fileCount = 0, smallSize = 0, smallLogical = 0, smallCount = 0;
+            bool incomplete = false;
+            long unread = err != 0 ? 1 : 0;
 
-            Native.WIN32_FIND_DATA fd;
-            IntPtr h = Native.FindFirstFileExW(Native.LongPath(path) + "*", Native.FindExInfoBasic, out fd, 0,
-                                               IntPtr.Zero, Native.FIND_FIRST_EX_LARGE_FETCH);
-            if (h == Native.INVALID)
+            foreach (var e in entries)
             {
-                dir.Denied = true;
-                Interlocked.Increment(ref DeniedCount);
-                dir.Children = new Node[0];
-                return;
-            }
-            try
-            {
-                do
+                if (Cancel) { incomplete = true; break; }
+
+                if ((e.Attributes & Native.ATTR_DIRECTORY) != 0)
                 {
-                    if (Cancel) break;
-                    string name = fd.cFileName;
-                    if (name == "." || name == "..") continue;
-                    uint attr = fd.dwFileAttributes;
-
-                    if ((attr & Native.ATTR_DIRECTORY) != 0)
-                    {
-                        // Junction / symlink не обходимо, щоб не рахувати двічі і не зациклитися
-                        if ((attr & Native.ATTR_REPARSE) != 0 &&
-                            (fd.dwReserved0 == Native.TAG_MOUNT_POINT || fd.dwReserved0 == Native.TAG_SYMLINK))
-                            continue;
-                        subdirs.Add(new Node { Name = name, Parent = dir, IsDir = true });
+                    // Junction / symlink / точку монтування не обходимо: інакше подвійний облік і цикли
+                    if ((e.Attributes & Native.ATTR_REPARSE) != 0 &&
+                        (e.ReparseTag == Native.TAG_MOUNT_POINT || e.ReparseTag == Native.TAG_SYMLINK))
                         continue;
-                    }
+                    subdirs.Add(new Node { Name = e.Name, Parent = dir, Kind = NodeKind.Dir });
+                    continue;
+                }
 
-                    long size = ((long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-                    // Хмарні файли (OneDrive «лише в мережі») фізично місця не займають
-                    if ((attr & (Native.ATTR_OFFLINE | Native.ATTR_RECALL_ON_DATA_ACCESS | Native.ATTR_RECALL_ON_OPEN)) != 0)
-                    {
-                        Interlocked.Increment(ref CloudCount);
-                        size = 0;
-                    }
+                long size = e.Allocated, logical = e.Logical;
+                if ((e.Attributes & Native.ATTR_CLOUD_ONLY) != 0) Interlocked.Increment(ref CloudFiles);
+                if (!FirstSighting(e.FileId))
+                {
+                    Interlocked.Increment(ref HardlinkDuplicates);
+                    Interlocked.Add(ref HardlinkBytes, size);
+                    size = 0; logical = 0;
+                }
 
-                    fileCount++;
-                    filesSize += size;
-                    Interlocked.Increment(ref FileCount);
-                    Interlocked.Add(ref Bytes, size);
+                fileCount++;
+                filesSize += size;
+                filesLogical += logical;
+                Interlocked.Increment(ref FileCount);
+                Interlocked.Add(ref Bytes, size);
 
-                    var st = Ext.GetOrAdd(ExtOf(name), k => new ExtStat());
-                    Interlocked.Add(ref st.Size, size);
-                    Interlocked.Increment(ref st.Count);
+                var st = Ext.GetOrAdd(ExtOf(e.Name), k => new ExtCounter());
+                Interlocked.Add(ref st.Size, size);
+                Interlocked.Increment(ref st.Count);
 
-                    if (size >= BigThreshold)
-                    {
-                        long ft = ((long)fd.ftLastWriteTime.High << 32) | fd.ftLastWriteTime.Low;
-                        DateTime mod;
-                        try { mod = DateTime.FromFileTime(ft); } catch { mod = DateTime.MinValue; }
-                        var f = new Node { Name = name, Parent = dir, Size = size, Files = 1, Modified = mod };
-                        kids.Add(f);
-                        lock (BigFiles) BigFiles.Add(f);
-                    }
-                    else
-                    {
-                        smallSize += size;
-                        smallCount++;
-                    }
-                } while (Native.FindNextFileW(h, out fd));
-            }
-            finally
-            {
-                Native.FindClose(h);
+                if (size >= BigFileThreshold)
+                {
+                    DateTime mod;
+                    try { mod = DateTime.FromFileTime(e.LastWrite); } catch { mod = DateTime.MinValue; }
+                    var f = new Node { Name = e.Name, Parent = dir, Kind = NodeKind.File, Size = size, Logical = logical, Files = 1, Modified = mod };
+                    kids.Add(f);
+                    lock (BigFiles) BigFiles.Add(f);
+                }
+                else
+                {
+                    smallSize += size;
+                    smallLogical += logical;
+                    smallCount++;
+                }
             }
 
             if (!Cancel)
             {
-                if (depth < 3 && subdirs.Count > 1)
+                if (depth < ParallelDepth && subdirs.Count > 1)
                 {
                     Parallel.ForEach(subdirs, new ParallelOptions { MaxDegreeOfParallelism = 8 },
-                                     d => ScanDir(d, path + d.Name + "\\", depth + 1));
+                                     d => { if (!Cancel) ScanDir(d, path + d.Name + "\\", depth + 1); });
                 }
                 else
                 {
@@ -289,20 +534,24 @@ namespace DiskUsage
                 }
             }
 
-            long total = filesSize, files = fileCount, dirs = subdirs.Count;
+            long total = filesSize, logicalTotal = filesLogical, files = fileCount, dirs = subdirs.Count;
             foreach (var d in subdirs)
             {
-                if (d.Children == null) d.Children = new Node[0]; // не просканована через Cancel
-                total += d.Size; files += d.Files; dirs += d.Dirs;
+                if (d.Children == null) { d.Children = Node.None; d.Incomplete = true; } // не дійшли через «Стоп»
+                if (d.Incomplete) incomplete = true;
+                unread += d.UnreadDirs;
+                total += d.Size; logicalTotal += d.Logical; files += d.Files; dirs += d.Dirs;
             }
-            dir.Size = total; dir.Files = files; dir.Dirs = dirs;
+            dir.Size = total; dir.Logical = logicalTotal; dir.Files = files; dir.Dirs = dirs;
+            dir.Incomplete = incomplete;
+            dir.UnreadDirs = unread;
 
             kids.AddRange(subdirs);
             if (smallCount > 0)
                 kids.Add(new Node
                 {
-                    Name = "[" + smallCount.ToString("#,0") + " дрібних файлів < 1 МБ]",
-                    Parent = dir, IsGroup = true, Size = smallSize, Files = smallCount
+                    Name = "[" + Display.Num(smallCount) + " дрібних файлів < " + Display.Size(BigFileThreshold) + "]",
+                    Parent = dir, Kind = NodeKind.SmallFilesGroup, Size = smallSize, Logical = smallLogical, Files = smallCount
                 });
             kids.Sort(Node.BySizeDesc);
             dir.Children = kids.ToArray();
@@ -311,12 +560,13 @@ namespace DiskUsage
 
     // ───────────────────────────── Форматування ─────────────────────────────
 
-    static class Fmt
+    static class Display
     {
         static readonly string[] Units = { "Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ" };
 
         public static string Size(long b)
         {
+            if (b < 0) return "−" + Size(-b);
             if (b < 1024) return b + " Б";
             double v = b; int i = 0;
             while (v >= 1024 && i < Units.Length - 1) { v /= 1024; i++; }
@@ -343,15 +593,23 @@ namespace DiskUsage
             Dock = DockStyle.Fill;
             BorderStyle = BorderStyle.None;
         }
+
+        /// <summary>Скидає виділення і змінює кількість рядків віртуального списку.</summary>
+        public void ResetVirtual(int count)
+        {
+            SelectedIndices.Clear();
+            VirtualListSize = count;
+            Invalidate();
+        }
     }
 
     // ───────────────────────────── Treemap ─────────────────────────────
 
     sealed class Treemap : Control
     {
-        struct Cell { public RectangleF R; public Node N; }
+        struct Tile { public RectangleF Rect; public Node Node; }
 
-        static readonly Color[] Pal =
+        static readonly Color[] Palette =
         {
             Color.FromArgb(66, 133, 244), Color.FromArgb(219, 68, 55), Color.FromArgb(244, 180, 0),
             Color.FromArgb(15, 157, 88), Color.FromArgb(171, 71, 188), Color.FromArgb(0, 172, 193),
@@ -359,7 +617,9 @@ namespace DiskUsage
             Color.FromArgb(240, 98, 146), Color.FromArgb(0, 137, 123), Color.FromArgb(141, 110, 99)
         };
 
-        readonly List<Cell> cells = new List<Cell>();
+        const int MaxNestLevel = 3;
+
+        readonly List<Tile> tiles = new List<Tile>();
         Bitmap cache;
         Node root, selected, hot;
 
@@ -394,23 +654,21 @@ namespace DiskUsage
             if (Width <= 0 || Height <= 0) return;
             if (cache == null) Build();
             e.Graphics.DrawImageUnscaled(cache, 0, 0);
-            if (selected != null)
+            if (selected == null) return;
+            foreach (var t in tiles)
             {
-                foreach (var c in cells)
-                {
-                    if (c.N != selected) continue;
-                    var r = Rectangle.Round(c.R);
-                    r.Width = Math.Max(1, r.Width - 1); r.Height = Math.Max(1, r.Height - 1);
-                    using (var p = new Pen(Color.White, 3)) e.Graphics.DrawRectangle(p, r);
-                    e.Graphics.DrawRectangle(Pens.Black, r);
-                    break;
-                }
+                if (t.Node != selected) continue;
+                var r = Rectangle.Round(t.Rect);
+                r.Width = Math.Max(1, r.Width - 1); r.Height = Math.Max(1, r.Height - 1);
+                using (var p = new Pen(Color.White, 3)) e.Graphics.DrawRectangle(p, r);
+                e.Graphics.DrawRectangle(Pens.Black, r);
+                break;
             }
         }
 
         void Build()
         {
-            cells.Clear();
+            tiles.Clear();
             cache = new Bitmap(Math.Max(1, Width), Math.Max(1, Height));
             using (var g = Graphics.FromImage(cache))
             {
@@ -429,91 +687,80 @@ namespace DiskUsage
 
         void DrawLevel(Graphics g, Node parent, RectangleF area, int level, Color inherited)
         {
-            var items = new List<Node>();
-            foreach (var c in parent.Children) if (c.Size > 0) items.Add(c);
+            var items = parent.Children.Where(c => c.Size > 0).ToList();
             if (items.Count == 0) return;
             items.Sort(Node.BySizeDesc);
             var placed = Squarify(items, area);
-            int fh = Font.Height;
+            int lineHeight = Font.Height;
 
             for (int i = 0; i < placed.Count; i++)
             {
                 Node n = placed[i].Key;
                 RectangleF r = placed[i].Value;
                 if (r.Width < 1f || r.Height < 1f) continue;
-                Color baseC = level == 0 ? Pal[i % Pal.Length] : inherited;
-                cells.Add(new Cell { R = r, N = n });
+                Color baseColor = level == 0 ? Palette[i % Palette.Length] : inherited;
+                tiles.Add(new Tile { Rect = r, Node = n });
 
-                bool nest = n.IsDir && n.Children != null && n.Children.Length > 0 && level < 3 &&
-                            r.Width > 24 && r.Height > fh + 16;
+                bool nest = n.IsDir && n.Children != null && n.Children.Length > 0 && level < MaxNestLevel &&
+                            r.Width > 24 && r.Height > lineHeight + 16;
                 if (nest)
                 {
-                    using (var b = new SolidBrush(Shade(baseC, -0.45 + level * 0.08))) g.FillRectangle(b, r);
-                    float hh = (r.Height > fh * 3 && r.Width > 40) ? fh + 1 : 2;
-                    if (hh > 2)
-                        DrawLabel(g, n.Name + "   " + Fmt.Size(n.Size), new RectangleF(r.X + 3, r.Y + 1, r.Width - 6, hh), Color.White);
-                    var inner = new RectangleF(r.X + 2, r.Y + hh, r.Width - 4, r.Height - hh - 2);
-                    if (inner.Width >= 2 && inner.Height >= 2) DrawLevel(g, n, inner, level + 1, baseC);
+                    using (var b = new SolidBrush(Shade(baseColor, -0.45 + level * 0.08))) g.FillRectangle(b, r);
+                    float header = (r.Height > lineHeight * 3 && r.Width > 40) ? lineHeight + 1 : 2;
+                    if (header > 2)
+                        DrawLabel(g, n.Name + "   " + Display.Size(n.Size), new RectangleF(r.X + 3, r.Y + 1, r.Width - 6, header), Color.White);
+                    var inner = new RectangleF(r.X + 2, r.Y + header, r.Width - 4, r.Height - header - 2);
+                    if (inner.Width >= 2 && inner.Height >= 2) DrawLevel(g, n, inner, level + 1, baseColor);
                 }
                 else
                 {
-                    Color c = n.IsGroup ? Blend(baseC, Color.Gray, 0.65) : n.IsDir ? baseC : Shade(baseC, 0.18);
+                    Color c = n.IsGroup ? Blend(baseColor, Color.Gray, 0.65) : n.IsDir ? baseColor : Shade(baseColor, 0.18);
                     FillCushion(g, r, c);
-                    if (r.Width > 46 && r.Height > fh * 2 + 2)
-                        DrawLabel(g, n.Name + "\n" + Fmt.Size(n.Size), RectangleF.Inflate(r, -3, -2),
+                    if (r.Width > 46 && r.Height > lineHeight * 2 + 2)
+                        DrawLabel(g, n.Name + "\n" + Display.Size(n.Size), RectangleF.Inflate(r, -3, -2),
                                   Luma(c) > 150 ? Color.Black : Color.White);
                 }
             }
         }
 
+        // Squarified treemap (Bruls, Huizing, van Wijk); items мають бути відсортовані за спаданням
         static List<KeyValuePair<Node, RectangleF>> Squarify(List<Node> items, RectangleF rect)
         {
             var res = new List<KeyValuePair<Node, RectangleF>>();
-            double total = 0;
-            foreach (var n in items) total += n.Size;
+            double total = items.Sum(n => (double)n.Size);
             if (total <= 0) return res;
             double scale = (double)rect.Width * rect.Height / total;
-            int i = 0, cnt = items.Count;
+            int i = 0, count = items.Count;
             RectangleF r = rect;
 
-            while (i < cnt)
+            while (i < count)
             {
                 if (r.Width < 0.5f || r.Height < 0.5f) break;
                 double side = Math.Min(r.Width, r.Height);
                 int j = i;
-                double sum = 0, worst = double.MaxValue;
-                double maxA = items[i].Size * scale;
-                while (j < cnt)
+                double rowArea = 0, worst = double.MaxValue;
+                double maxArea = items[i].Size * scale;
+                while (j < count)
                 {
-                    double s2 = sum + items[j].Size * scale;
-                    double minA = items[j].Size * scale;
-                    double w = Math.Max(side * side * maxA / (s2 * s2), (s2 * s2) / (side * side * minA));
-                    if (j > i && w > worst) break;
-                    worst = w; sum = s2; j++;
+                    double withNext = rowArea + items[j].Size * scale;
+                    double minArea = items[j].Size * scale;
+                    double ratio = Math.Max(side * side * maxArea / (withNext * withNext), (withNext * withNext) / (side * side * minArea));
+                    if (j > i && ratio > worst) break;
+                    worst = ratio; rowArea = withNext; j++;
                 }
-                double thick = sum / side;
-                if (r.Width >= r.Height)
+                double thick = rowArea / side;
+                bool column = r.Width >= r.Height;
+                double pos = column ? r.Y : r.X;
+                for (int k = i; k < j; k++)
                 {
-                    double y = r.Y;
-                    for (int k = i; k < j; k++)
-                    {
-                        double hh = items[k].Size * scale / thick;
-                        res.Add(new KeyValuePair<Node, RectangleF>(items[k], new RectangleF(r.X, (float)y, (float)thick, (float)hh)));
-                        y += hh;
-                    }
-                    r = new RectangleF(r.X + (float)thick, r.Y, r.Width - (float)thick, r.Height);
+                    double len = items[k].Size * scale / thick;
+                    var cell = column ? new RectangleF(r.X, (float)pos, (float)thick, (float)len)
+                                      : new RectangleF((float)pos, r.Y, (float)len, (float)thick);
+                    res.Add(new KeyValuePair<Node, RectangleF>(items[k], cell));
+                    pos += len;
                 }
-                else
-                {
-                    double x = r.X;
-                    for (int k = i; k < j; k++)
-                    {
-                        double ww = items[k].Size * scale / thick;
-                        res.Add(new KeyValuePair<Node, RectangleF>(items[k], new RectangleF((float)x, r.Y, (float)ww, (float)thick)));
-                        x += ww;
-                    }
-                    r = new RectangleF(r.X, r.Y + (float)thick, r.Width, r.Height - (float)thick);
-                }
+                r = column ? new RectangleF(r.X + (float)thick, r.Y, r.Width - (float)thick, r.Height)
+                           : new RectangleF(r.X, r.Y + (float)thick, r.Width, r.Height - (float)thick);
                 i = j;
             }
             return res;
@@ -541,10 +788,9 @@ namespace DiskUsage
             }
         }
 
-        static Color Shade(Color c, double amt)
+        static Color Shade(Color c, double amount)
         {
-            if (amt >= 0) return Blend(c, Color.White, amt);
-            return Blend(c, Color.Black, -amt);
+            return amount >= 0 ? Blend(c, Color.White, amount) : Blend(c, Color.Black, -amount);
         }
 
         static Color Blend(Color a, Color b, double t)
@@ -557,8 +803,8 @@ namespace DiskUsage
 
         Node HitTest(Point p)
         {
-            for (int i = cells.Count - 1; i >= 0; i--)
-                if (cells[i].R.Contains(p.X, p.Y)) return cells[i].N;
+            for (int i = tiles.Count - 1; i >= 0; i--)
+                if (tiles[i].Rect.Contains(p.X, p.Y)) return tiles[i].Node;
             return null;
         }
 
@@ -592,12 +838,59 @@ namespace DiskUsage
         }
     }
 
+    // ───────────────────────────── Диски ─────────────────────────────
+
+    static class Drives
+    {
+        public static IEnumerable<DriveInfo> Ready()
+        {
+            foreach (var d in DriveInfo.GetDrives())
+            {
+                bool ready;
+                try { ready = d.IsReady; } catch { ready = false; }
+                if (ready) yield return d;
+            }
+        }
+
+        public static long Used(DriveInfo d) { return d.TotalSize - d.TotalFreeSpace; }
+
+        public static string TypeName(DriveType t)
+        {
+            switch (t)
+            {
+                case DriveType.Fixed: return "Локальний";
+                case DriveType.Removable: return "Знімний";
+                case DriveType.Network: return "Мережевий";
+                case DriveType.CDRom: return "CD/DVD";
+                case DriveType.Ram: return "RAM";
+                default: return t.ToString();
+            }
+        }
+
+        /// <summary>Кошик є лише на локальних нерухомих дисках; на мережевих і знімних видалення безповоротне.</summary>
+        public static bool HasRecycleBin(string path)
+        {
+            if (path.StartsWith(@"\\")) return false;
+            try { return new DriveInfo(Path.GetPathRoot(path)).DriveType == DriveType.Fixed; }
+            catch { return false; }
+        }
+    }
+
     // ───────────────────────────── Головне вікно ─────────────────────────────
 
     sealed class MainForm : Form
     {
+        const int TopFilesLimit = 5000;
+        const int ShellMaxPath = 259;
+        const string IconKeyDir = "<dir>", IconKeyFile = "<file>";
+
+        // Колонки списку папок
+        const int ColName = 0, ColSize = 1, ColShare = 2, ColLogical = 3, ColFiles = 4, ColDirs = 5;
+        // Колонки списку найбільших файлів
+        const int FColName = 0, FColSize = 1, FColModified = 2, FColLocation = 3;
+
         readonly string startPath;
-        readonly float scale;
+        readonly float dpiScale;
 
         ToolStripDropDownButton btnDrive;
         ToolStripButton btnFolder, btnStop, btnRescan, btnUp, btnAdmin;
@@ -619,11 +912,12 @@ namespace DiskUsage
         Scanner scanner;
         bool scanning;
         Node rootNode, current, ctxNode;
-        Node[] curItems = new Node[0];
-        Node[] topFiles = new Node[0];
-        int folderSortCol = 1; bool folderSortAsc;
-        int filesSortCol = 1; bool filesSortAsc;
-        long driveUsed = -1;
+        Node[] curItems = Node.None;
+        Node[] topFiles = Node.None;
+        readonly SortState folderSort = new SortState(ColSize, false);
+        readonly SortState filesSort = new SortState(FColSize, false);
+        long driveUsed = -1;      // зайнято на диску кореня сканування (якщо скануємо цілий диск)
+        long recycledBytes;       // скільки переміщено в кошик цього сеансу (це місце досі зайняте)
         bool suppressSelect;
 
         public MainForm(string startPath)
@@ -631,9 +925,9 @@ namespace DiskUsage
             this.startPath = startPath;
             Text = "Disk Usage — що займає місце на дисках";
             Font = new Font("Segoe UI", 9f);
-            using (var g = CreateGraphics()) scale = g.DpiX / 96f;
-            Size = new Size(S(1280), S(800));
-            MinimumSize = new Size(S(700), S(450));
+            using (var g = CreateGraphics()) dpiScale = g.DpiX / 96f;
+            Size = new Size(Dpi(1280), Dpi(800));
+            MinimumSize = new Size(Dpi(700), Dpi(450));
             StartPosition = FormStartPosition.CenterScreen;
 
             try { Icon = Native.GetIcon(Path.GetPathRoot(Environment.SystemDirectory), 0, Native.SHGFI_LARGEICON); } catch { }
@@ -645,25 +939,37 @@ namespace DiskUsage
             timer = new System.Windows.Forms.Timer { Interval = 250 };
             timer.Tick += (s, e) => UpdateProgress();
 
-            Load += (s, e) => { split.SplitterDistance = (int)(split.Width * 0.46); };
+            Load += (s, e) => { split.SplitterDistance = (int)(split.Width * 0.5); };
             Shown += (s, e) => { if (!string.IsNullOrEmpty(this.startPath)) StartScan(this.startPath); };
             FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; };
         }
 
-        int S(int px) { return (int)Math.Round(px * scale); }
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Escape && scanning && scanner != null)
+            {
+                scanner.Cancel = true;
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
 
-        // ─── UI ───
+        /// <summary>Перераховує пікселі з 96 DPI у поточний масштаб екрана.</summary>
+        int Dpi(int px) { return (int)Math.Round(px * dpiScale); }
+
+        // ─── Іконки ───
 
         void BuildIcons()
         {
-            icons = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(S(16), S(16)) };
-            AddIcon("<dir>", Native.GetIcon("folder", Native.ATTR_DIRECTORY, Native.SHGFI_SMALLICON | Native.SHGFI_USEFILEATTRIBUTES));
-            AddIcon("<file>", Native.GetIcon("file", 0x80, Native.SHGFI_SMALLICON | Native.SHGFI_USEFILEATTRIBUTES));
+            icons = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(Dpi(16), Dpi(16)) };
+            const uint small = Native.SHGFI_SMALLICON | Native.SHGFI_USEFILEATTRIBUTES;
+            AddIcon(IconKeyDir, Native.GetIcon("folder", Native.ATTR_DIRECTORY, small));
+            AddIcon(IconKeyFile, Native.GetIcon("file", Native.ATTR_NORMAL, small));
         }
 
         int AddIcon(string key, Icon ico)
         {
-            if (ico == null) return iconIndex.ContainsKey("<file>") ? iconIndex["<file>"] : -1;
+            if (ico == null) return iconIndex.ContainsKey(IconKeyFile) ? iconIndex[IconKeyFile] : -1;
             // ImageList звертається до джерела ліниво, тому додаємо незалежну копію-bitmap
             icons.Images.Add(key, ico.ToBitmap());
             int idx = icons.Images.Count - 1;
@@ -674,34 +980,45 @@ namespace DiskUsage
 
         int IconFor(Node n)
         {
-            if (n.IsDir) return iconIndex["<dir>"];
-            if (n.IsGroup) return iconIndex["<file>"];
+            if (n.IsDir) return iconIndex[IconKeyDir];
+            if (n.IsGroup) return iconIndex[IconKeyFile];
             return IconForExt(Scanner.ExtOf(n.Name));
         }
 
         int IconForExt(string ext)
         {
-            if (string.IsNullOrEmpty(ext)) return iconIndex["<file>"];
+            if (string.IsNullOrEmpty(ext)) return iconIndex[IconKeyFile];
             int idx;
             if (iconIndex.TryGetValue(ext, out idx)) return idx;
             Icon ico = null;
-            try { ico = Native.GetIcon("x" + ext, 0x80, Native.SHGFI_SMALLICON | Native.SHGFI_USEFILEATTRIBUTES); } catch { }
+            try { ico = Native.GetIcon("x" + ext, Native.ATTR_NORMAL, Native.SHGFI_SMALLICON | Native.SHGFI_USEFILEATTRIBUTES); } catch { }
             idx = AddIcon(ext, ico);
             iconIndex[ext] = idx;
             return idx;
         }
 
+        // ─── UI ───
+
+        Label MakeHint(string text)
+        {
+            return new Label
+            {
+                Dock = DockStyle.Bottom, Height = Dpi(26), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.DimGray,
+                Padding = new Padding(Dpi(8), 0, 0, 0), Text = text
+            };
+        }
+
         void BuildUi()
         {
             // Панель інструментів
-            var ts = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(S(6), S(3), S(6), S(3)) };
+            var ts = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(Dpi(6), Dpi(3), Dpi(6), Dpi(3)) };
             btnDrive = new ToolStripDropDownButton("💽 Сканувати диск");
             btnDrive.DropDownOpening += (s, e) => FillDriveMenu();
             btnFolder = new ToolStripButton("📁 Сканувати папку…");
             btnFolder.Click += (s, e) => ChooseFolder();
             btnRescan = new ToolStripButton("⟳ Пересканувати") { Enabled = false };
             btnRescan.Click += (s, e) => { if (rootNode != null) StartScan(rootNode.Name); };
-            btnStop = new ToolStripButton("■ Стоп") { Enabled = false };
+            btnStop = new ToolStripButton("■ Стоп") { Enabled = false, ToolTipText = "Зупинити сканування (Esc)" };
             btnStop.Click += (s, e) => { if (scanner != null) scanner.Cancel = true; };
             btnUp = new ToolStripButton("▲ Вгору") { Enabled = false };
             btnUp.Click += (s, e) => GoUp();
@@ -709,15 +1026,12 @@ namespace DiskUsage
             btnAdmin.ToolTipText = "Без прав адміністратора частина системних папок недоступна і не буде врахована";
             btnAdmin.Click += (s, e) => RestartAsAdmin();
             btnAdmin.Visible = !IsAdmin();
-            ts.Items.AddRange(new ToolStripItem[]
-            {
-                btnDrive, btnFolder, btnRescan, btnStop, new ToolStripSeparator(), btnUp, btnAdmin
-            });
+            ts.Items.AddRange(new ToolStripItem[] { btnDrive, btnFolder, btnRescan, btnStop, new ToolStripSeparator(), btnUp, btnAdmin });
 
             pathLabel = new Label
             {
-                Dock = DockStyle.Top, AutoSize = false, Height = S(28), TextAlign = ContentAlignment.MiddleLeft,
-                Padding = new Padding(S(8), 0, S(8), 0), BackColor = Color.FromArgb(240, 243, 248),
+                Dock = DockStyle.Top, AutoSize = false, Height = Dpi(28), TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(Dpi(8), 0, Dpi(8), 0), BackColor = Color.FromArgb(240, 243, 248),
                 Font = new Font("Segoe UI Semibold", 9.5f), AutoEllipsis = true,
                 Text = "Оберіть диск (вкладка «Диски» — подвійний клік) або папку для аналізу"
             };
@@ -725,156 +1039,32 @@ namespace DiskUsage
             // Статус
             var ss = new StatusStrip();
             statusLabel = new ToolStripStatusLabel { Spring = true, TextAlign = ContentAlignment.MiddleLeft, Text = "Готово" };
-            progress = new ToolStripProgressBar { Style = ProgressBarStyle.Marquee, Visible = false, Size = new Size(S(150), S(16)) };
+            progress = new ToolStripProgressBar { Style = ProgressBarStyle.Marquee, Visible = false, Size = new Size(Dpi(150), Dpi(16)) };
             ss.Items.Add(statusLabel);
             ss.Items.Add(progress);
 
             // Контекстне меню
             ctx = new ContextMenuStrip();
-            miGo = new ToolStripMenuItem("Перейти до папки", null, (s, e) => GoToNode(ctxNode));
+            miGo = new ToolStripMenuItem("Перейти", null, (s, e) => GoToNode(ctxNode));
             miOpen = new ToolStripMenuItem("Відкрити", null, (s, e) => OpenNode(ctxNode));
             miExplorer = new ToolStripMenuItem("Показати в Провіднику", null, (s, e) => ShowInExplorer(ctxNode));
-            miCopy = new ToolStripMenuItem("Копіювати шлях", null, (s, e) => { if (ctxNode != null) Clipboard.SetText(ctxNode.FullPath); });
+            miCopy = new ToolStripMenuItem("Копіювати шлях", null, (s, e) => { if (ctxNode != null) Clipboard.SetText(ctxNode.ShellPath); });
             miDelete = new ToolStripMenuItem("Видалити в кошик…", null, (s, e) => DeleteNode(ctxNode));
             ctx.Items.AddRange(new ToolStripItem[] { miGo, miOpen, miExplorer, miCopy, new ToolStripSeparator(), miDelete });
             ctx.Opening += OnCtxOpening;
 
             // Вкладки
-            tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(S(12), S(4)) };
+            tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(Dpi(12), Dpi(4)) };
             tabDrives = new TabPage("Диски");
             tabFolders = new TabPage("Папки і карта");
             tabFiles = new TabPage("Найбільші файли");
             tabExt = new TabPage("Типи файлів");
             tabs.TabPages.AddRange(new[] { tabDrives, tabFolders, tabFiles, tabExt });
 
-            // Диски
-            drivesList = new BufferedListView { SmallImageList = icons };
-            drivesList.Columns.Add("Диск", S(110));
-            drivesList.Columns.Add("Мітка", S(160));
-            drivesList.Columns.Add("Тип / ФС", S(130));
-            drivesList.Columns.Add("Обсяг", S(90), HorizontalAlignment.Right);
-            drivesList.Columns.Add("Зайнято", S(90), HorizontalAlignment.Right);
-            drivesList.Columns.Add("Вільно", S(90), HorizontalAlignment.Right);
-            drivesList.Columns.Add("Заповнення", S(260));
-            SetupBar(drivesList, 6, it =>
-            {
-                var d = it.Tag as DriveInfo;
-                if (d == null) return 0;
-                try { return d.TotalSize > 0 ? (double)(d.TotalSize - d.TotalFreeSpace) / d.TotalSize : 0; } catch { return 0; }
-            }, f => f >= 0.9 ? Color.FromArgb(218, 59, 1) : f >= 0.75 ? Color.FromArgb(234, 157, 0) : Color.FromArgb(38, 120, 220));
-            drivesList.DoubleClick += (s, e) =>
-            {
-                if (drivesList.SelectedItems.Count == 0) return;
-                var d = drivesList.SelectedItems[0].Tag as DriveInfo;
-                if (d != null) StartScan(d.RootDirectory.FullName);
-            };
-            drivesList.KeyDown += (s, e) =>
-            {
-                if (e.KeyCode == Keys.Enter && drivesList.SelectedItems.Count > 0)
-                {
-                    var d = drivesList.SelectedItems[0].Tag as DriveInfo;
-                    if (d != null) StartScan(d.RootDirectory.FullName);
-                }
-                if (e.KeyCode == Keys.F5) LoadDrives();
-            };
-            var drivesHint = new Label
-            {
-                Dock = DockStyle.Bottom, Height = S(26), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.DimGray,
-                Padding = new Padding(S(8), 0, 0, 0),
-                Text = "Подвійний клік по диску — почати сканування.  F5 — оновити список."
-            };
-            tabDrives.Controls.Add(drivesList);
-            tabDrives.Controls.Add(drivesHint);
-
-            // Папки + treemap
-            folderList = new BufferedListView { VirtualMode = true, SmallImageList = icons, ContextMenuStrip = ctx };
-            folderList.Columns.Add("Назва", S(250));
-            folderList.Columns.Add("Розмір", S(80), HorizontalAlignment.Right);
-            folderList.Columns.Add("Частка", S(150));
-            folderList.Columns.Add("Файлів", S(80), HorizontalAlignment.Right);
-            folderList.Columns.Add("Папок", S(65), HorizontalAlignment.Right);
-            folderList.RetrieveVirtualItem += (s, e) => e.Item = MakeFolderItem(curItems[e.ItemIndex]);
-            SetupBar(folderList, 2, it =>
-            {
-                var n = it.Tag as Node;
-                return (n == null || current == null || current.Size <= 0) ? 0 : (double)n.Size / current.Size;
-            }, f => Color.FromArgb(38, 120, 220));
-            folderList.ColumnClick += (s, e) =>
-            {
-                if (folderSortCol == e.Column) folderSortAsc = !folderSortAsc;
-                else { folderSortCol = e.Column; folderSortAsc = e.Column == 0; }
-                if (current != null) ShowNode(current, SelectedFolderNode());
-            };
-            folderList.SelectedIndexChanged += (s, e) =>
-            {
-                if (suppressSelect) return;
-                var n = SelectedFolderNode();
-                treemap.Selected = n;
-                if (n != null) ShowNodeStatus(n);
-            };
-            folderList.DoubleClick += (s, e) => ActivateFolderItem(SelectedFolderNode());
-            folderList.KeyDown += (s, e) =>
-            {
-                if (e.KeyCode == Keys.Enter) ActivateFolderItem(SelectedFolderNode());
-                else if (e.KeyCode == Keys.Back) GoUp();
-                else if (e.KeyCode == Keys.Delete) DeleteNode(SelectedFolderNode());
-            };
-
-            treemap = new Treemap { Dock = DockStyle.Fill, ContextMenuStrip = ctx };
-            treemap.NodeHover += n => { if (n != null) ShowNodeStatus(n); };
-            treemap.NodeClicked += OnTreemapClick;
-            treemap.NodeDoubleClicked += n => { if (n.IsDir) ShowNode(n); else if (n.Parent != null) ShowNode(n.Parent, n); };
-
-            split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = S(5) };
-            split.Panel1.Controls.Add(folderList);
-            split.Panel2.Controls.Add(treemap);
-            tabFolders.Controls.Add(split);
-
-            // Найбільші файли
-            filesList = new BufferedListView { VirtualMode = true, SmallImageList = icons, ContextMenuStrip = ctx };
-            filesList.Columns.Add("Файл", S(300));
-            filesList.Columns.Add("Розмір", S(90), HorizontalAlignment.Right);
-            filesList.Columns.Add("Змінено", S(130));
-            filesList.Columns.Add("Розташування", S(600));
-            filesList.RetrieveVirtualItem += (s, e) =>
-            {
-                var n = topFiles[e.ItemIndex];
-                var it = new ListViewItem(n.Name, IconFor(n)) { Tag = n };
-                it.SubItems.Add(Fmt.Size(n.Size));
-                it.SubItems.Add(n.Modified == DateTime.MinValue ? "" : n.Modified.ToString("yyyy-MM-dd HH:mm"));
-                it.SubItems.Add(n.Parent != null ? n.Parent.FullPath : "");
-                e.Item = it;
-            };
-            filesList.ColumnClick += (s, e) =>
-            {
-                if (filesSortCol == e.Column) filesSortAsc = !filesSortAsc;
-                else { filesSortCol = e.Column; filesSortAsc = e.Column == 0 || e.Column == 3; }
-                SortTopFiles();
-            };
-            filesList.DoubleClick += (s, e) => GoToNode(SelectedFileNode());
-            filesList.KeyDown += (s, e) =>
-            {
-                if (e.KeyCode == Keys.Enter) GoToNode(SelectedFileNode());
-                else if (e.KeyCode == Keys.Delete) DeleteNode(SelectedFileNode());
-            };
-            tabFiles.Controls.Add(filesList);
-            tabFiles.Controls.Add(new Label
-            {
-                Dock = DockStyle.Bottom, Height = S(26), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.DimGray,
-                Padding = new Padding(S(8), 0, 0, 0),
-                Text = "До 5000 найбільших файлів (≥ 1 МБ). Подвійний клік — перейти до файлу в дереві, Delete — у кошик."
-            });
-
-            // Типи файлів
-            extList = new BufferedListView { SmallImageList = icons };
-            extList.Columns.Add("Розширення", S(180));
-            extList.Columns.Add("Розмір", S(90), HorizontalAlignment.Right);
-            extList.Columns.Add("Частка", S(200));
-            extList.Columns.Add("Файлів", S(100), HorizontalAlignment.Right);
-            extList.Columns.Add("Середній розмір", S(110), HorizontalAlignment.Right);
-            SetupBar(extList, 2, it => { var r = it.Tag as ExtRow; return r == null ? 0 : r.Frac; },
-                     f => Color.FromArgb(15, 157, 88));
-            tabExt.Controls.Add(extList);
+            BuildDrivesTab();
+            BuildFoldersTab();
+            BuildFilesTab();
+            BuildExtTab();
 
             Controls.Add(tabs);
             Controls.Add(pathLabel);
@@ -882,42 +1072,188 @@ namespace DiskUsage
             Controls.Add(ss);
         }
 
-        void SetupBar(BufferedListView lv, int barCol, Func<ListViewItem, double> frac, Func<double, Color> color)
+        void BuildDrivesTab()
+        {
+            drivesList = new BufferedListView { SmallImageList = icons };
+            drivesList.Columns.Add("Диск", Dpi(110));
+            drivesList.Columns.Add("Мітка", Dpi(160));
+            drivesList.Columns.Add("Тип / ФС", Dpi(130));
+            drivesList.Columns.Add("Обсяг", Dpi(90), HorizontalAlignment.Right);
+            drivesList.Columns.Add("Зайнято", Dpi(90), HorizontalAlignment.Right);
+            drivesList.Columns.Add("Вільно", Dpi(90), HorizontalAlignment.Right);
+            drivesList.Columns.Add("Заповнення", Dpi(260));
+            SetupShareBar(drivesList, 6, it =>
+            {
+                var d = it.Tag as DriveInfo;
+                if (d == null) return 0;
+                try { return d.TotalSize > 0 ? (double)Drives.Used(d) / d.TotalSize : 0; } catch { return 0; }
+            }, f => f >= 0.9 ? Color.FromArgb(218, 59, 1) : f >= 0.75 ? Color.FromArgb(234, 157, 0) : Color.FromArgb(38, 120, 220));
+            drivesList.DoubleClick += (s, e) => ScanSelectedDrive();
+            drivesList.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) ScanSelectedDrive();
+                else if (e.KeyCode == Keys.F5) LoadDrives();
+            };
+            tabDrives.Controls.Add(drivesList);
+            tabDrives.Controls.Add(MakeHint("Подвійний клік по диску — почати сканування.  F5 — оновити список."));
+        }
+
+        void BuildFoldersTab()
+        {
+            folderList = new BufferedListView { VirtualMode = true, SmallImageList = icons, ContextMenuStrip = ctx };
+            folderList.Columns.Add("Назва", Dpi(250));
+            folderList.Columns.Add("На диску", Dpi(80), HorizontalAlignment.Right);
+            folderList.Columns.Add("Частка", Dpi(150));
+            folderList.Columns.Add("Логічний", Dpi(80), HorizontalAlignment.Right);
+            folderList.Columns.Add("Файлів", Dpi(80), HorizontalAlignment.Right);
+            folderList.Columns.Add("Папок", Dpi(65), HorizontalAlignment.Right);
+            folderList.RetrieveVirtualItem += (s, e) => e.Item = MakeFolderItem(curItems[e.ItemIndex]);
+            SetupShareBar(folderList, ColShare, it =>
+            {
+                var n = it.Tag as Node;
+                return (n == null || current == null || current.Size <= 0) ? 0 : (double)n.Size / current.Size;
+            }, f => Color.FromArgb(38, 120, 220));
+            folderList.ColumnClick += (s, e) =>
+            {
+                folderSort.Click(e.Column, e.Column == ColName);
+                if (current != null) ShowNode(current, SelectedNode(folderList, curItems));
+            };
+            folderList.SelectedIndexChanged += (s, e) =>
+            {
+                if (suppressSelect) return;
+                var n = SelectedNode(folderList, curItems);
+                treemap.Selected = n;
+                if (n != null) ShowNodeStatus(n);
+            };
+            folderList.DoubleClick += (s, e) => ActivateFolderItem(SelectedNode(folderList, curItems));
+            folderList.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) ActivateFolderItem(SelectedNode(folderList, curItems));
+                else if (e.KeyCode == Keys.Back) GoUp();
+                else if (e.KeyCode == Keys.Delete) DeleteNode(SelectedNode(folderList, curItems));
+            };
+
+            treemap = new Treemap { Dock = DockStyle.Fill, ContextMenuStrip = ctx };
+            treemap.NodeHover += n => { if (n != null) ShowNodeStatus(n); };
+            treemap.NodeClicked += OnTreemapClick;
+            treemap.NodeDoubleClicked += GoToNode;
+
+            split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = Dpi(5) };
+            split.Panel1.Controls.Add(folderList);
+            split.Panel2.Controls.Add(treemap);
+            tabFolders.Controls.Add(split);
+        }
+
+        void BuildFilesTab()
+        {
+            filesList = new BufferedListView { VirtualMode = true, SmallImageList = icons, ContextMenuStrip = ctx };
+            filesList.Columns.Add("Файл", Dpi(300));
+            filesList.Columns.Add("На диску", Dpi(90), HorizontalAlignment.Right);
+            filesList.Columns.Add("Змінено", Dpi(130));
+            filesList.Columns.Add("Розташування", Dpi(600));
+            filesList.RetrieveVirtualItem += (s, e) =>
+            {
+                var n = topFiles[e.ItemIndex];
+                var it = new ListViewItem(n.Name, IconFor(n)) { Tag = n };
+                it.SubItems.Add(Display.Size(n.Size));
+                it.SubItems.Add(n.Modified == DateTime.MinValue ? "" : n.Modified.ToString("yyyy-MM-dd HH:mm"));
+                it.SubItems.Add(n.Parent != null ? n.Parent.FullPath : "");
+                e.Item = it;
+            };
+            filesList.ColumnClick += (s, e) =>
+            {
+                filesSort.Click(e.Column, e.Column == FColName || e.Column == FColLocation);
+                filesSort.Apply(topFiles, FilesComparer);
+                filesList.ResetVirtual(topFiles.Length);
+            };
+            filesList.DoubleClick += (s, e) => GoToNode(SelectedNode(filesList, topFiles));
+            filesList.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) GoToNode(SelectedNode(filesList, topFiles));
+                else if (e.KeyCode == Keys.Delete) DeleteNode(SelectedNode(filesList, topFiles));
+            };
+            tabFiles.Controls.Add(filesList);
+            tabFiles.Controls.Add(MakeHint("До " + Display.Num(TopFilesLimit) + " найбільших файлів (від " +
+                Display.Size(Scanner.BigFileThreshold) + "). Подвійний клік — перейти до файлу в дереві, Delete — у кошик."));
+        }
+
+        void BuildExtTab()
+        {
+            extList = new BufferedListView { SmallImageList = icons };
+            extList.Columns.Add("Розширення", Dpi(180));
+            extList.Columns.Add("На диску", Dpi(90), HorizontalAlignment.Right);
+            extList.Columns.Add("Частка", Dpi(200));
+            extList.Columns.Add("Файлів", Dpi(100), HorizontalAlignment.Right);
+            extList.Columns.Add("Середній розмір", Dpi(110), HorizontalAlignment.Right);
+            SetupShareBar(extList, 2, it => { var r = it.Tag as ExtRow; return r == null ? 0 : r.Share; },
+                          f => Color.FromArgb(15, 157, 88));
+            tabExt.Controls.Add(extList);
+            tabExt.Controls.Add(MakeHint("Статистика за весь останній скан; після видалень оновиться при пересканувані."));
+        }
+
+        static Comparison<Node> FolderComparer(int column)
+        {
+            switch (column)
+            {
+                case ColName: return Node.ByName;
+                case ColLogical: return (a, b) => a.Logical.CompareTo(b.Logical);
+                case ColFiles: return (a, b) => a.Files.CompareTo(b.Files);
+                case ColDirs: return (a, b) => a.Dirs.CompareTo(b.Dirs);
+                default: return (a, b) => a.Size.CompareTo(b.Size);
+            }
+        }
+
+        static Comparison<Node> FilesComparer(int column)
+        {
+            switch (column)
+            {
+                case FColName: return Node.ByName;
+                case FColModified: return (a, b) => a.Modified.CompareTo(b.Modified);
+                case FColLocation:
+                    return (a, b) => string.Compare(a.Parent.FullPath, b.Parent.FullPath, StringComparison.CurrentCultureIgnoreCase);
+                default: return (a, b) => a.Size.CompareTo(b.Size);
+            }
+        }
+
+        void SetupShareBar(BufferedListView lv, int barColumn, Func<ListViewItem, double> share, Func<double, Color> color)
         {
             lv.OwnerDraw = true;
             lv.DrawColumnHeader += (s, e) => { e.DrawDefault = true; };
             lv.DrawItem += (s, e) => { };
             lv.DrawSubItem += (s, e) =>
             {
-                if (e.ColumnIndex != barCol) { e.DrawDefault = true; return; }
-                double f = frac(e.Item);
+                if (e.ColumnIndex != barColumn) { e.DrawDefault = true; return; }
+                double f = share(e.Item);
                 bool sel = e.Item.Selected;
                 var b = e.Bounds;
                 using (var bg = new SolidBrush(sel ? SystemColors.Highlight : SystemColors.Window)) e.Graphics.FillRectangle(bg, b);
-                int tw = S(48);
-                var track = new Rectangle(b.X + S(4), b.Y + S(4), Math.Max(0, b.Width - tw - S(8)), Math.Max(2, b.Height - S(8)));
+                int textWidth = Dpi(48);
+                var track = new Rectangle(b.X + Dpi(4), b.Y + Dpi(4), Math.Max(0, b.Width - textWidth - Dpi(8)), Math.Max(2, b.Height - Dpi(8)));
                 if (track.Width > 4)
                 {
                     using (var tb = new SolidBrush(Color.FromArgb(232, 234, 238))) e.Graphics.FillRectangle(tb, track);
-                    int fw = (int)Math.Round(track.Width * Math.Max(0, Math.Min(1, f)));
-                    if (fw > 0) using (var fb = new SolidBrush(color(f))) e.Graphics.FillRectangle(fb, track.X, track.Y, fw, track.Height);
+                    int filled = (int)Math.Round(track.Width * Math.Max(0, Math.Min(1, f)));
+                    if (filled > 0) using (var fb = new SolidBrush(color(f))) e.Graphics.FillRectangle(fb, track.X, track.Y, filled, track.Height);
                 }
-                var tr = new Rectangle(b.Right - tw - S(4), b.Y, tw, b.Height);
-                TextRenderer.DrawText(e.Graphics, Fmt.Pct(f), lv.Font, tr, sel ? SystemColors.HighlightText : SystemColors.WindowText,
+                var textRect = new Rectangle(b.Right - textWidth - Dpi(4), b.Y, textWidth, b.Height);
+                TextRenderer.DrawText(e.Graphics, Display.Pct(f), lv.Font, textRect, sel ? SystemColors.HighlightText : SystemColors.WindowText,
                                       TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             };
         }
 
         ListViewItem MakeFolderItem(Node n)
         {
-            var it = new ListViewItem(n.Name, IconFor(n)) { Tag = n };
-            if (n.Denied) it.ForeColor = Color.Firebrick;
+            // У назві показуємо лише власні проблеми вузла; «не прочитано всередині» — у рядку стану
+            string problem = n.Error != 0 || n.Incomplete ? n.Problem : null;
+            var it = new ListViewItem(problem == null ? n.Name : n.Name + "   (" + problem + ")", IconFor(n)) { Tag = n };
+            if (n.Error != 0) it.ForeColor = Color.Firebrick;
+            else if (n.Incomplete) it.ForeColor = Color.DarkOrange;
             else if (n.IsGroup) it.ForeColor = Color.DimGray;
-            it.SubItems.Add(Fmt.Size(n.Size));
+            it.SubItems.Add(Display.Size(n.Size));
             it.SubItems.Add("");
-            it.SubItems.Add(n.IsDir || n.IsGroup ? Fmt.Num(n.Files) : "");
-            it.SubItems.Add(n.IsDir ? Fmt.Num(n.Dirs) : "");
-            if (n.Denied) it.ToolTipText = "Немає доступу";
+            it.SubItems.Add(Display.Size(n.Logical));
+            it.SubItems.Add(n.IsDir || n.IsGroup ? Display.Num(n.Files) : "");
+            it.SubItems.Add(n.IsDir ? Display.Num(n.Dirs) : "");
             return it;
         }
 
@@ -927,20 +1263,18 @@ namespace DiskUsage
         {
             drivesList.BeginUpdate();
             drivesList.Items.Clear();
-            foreach (var d in DriveInfo.GetDrives())
+            foreach (var d in Drives.Ready())
             {
                 try
                 {
-                    if (!d.IsReady) continue;
                     string root = d.RootDirectory.FullName;
-                    int ic = iconIndex.ContainsKey(root) ? iconIndex[root]
-                           : AddIcon(root, Native.GetIcon(root, 0, Native.SHGFI_SMALLICON));
+                    int ic = iconIndex.ContainsKey(root) ? iconIndex[root] : AddIcon(root, Native.GetIcon(root, 0, Native.SHGFI_SMALLICON));
                     var it = new ListViewItem(root, ic) { Tag = d };
                     it.SubItems.Add(d.VolumeLabel);
-                    it.SubItems.Add(DriveTypeName(d.DriveType) + " / " + d.DriveFormat);
-                    it.SubItems.Add(Fmt.Size(d.TotalSize));
-                    it.SubItems.Add(Fmt.Size(d.TotalSize - d.TotalFreeSpace));
-                    it.SubItems.Add(Fmt.Size(d.TotalFreeSpace));
+                    it.SubItems.Add(Drives.TypeName(d.DriveType) + " / " + d.DriveFormat);
+                    it.SubItems.Add(Display.Size(d.TotalSize));
+                    it.SubItems.Add(Display.Size(Drives.Used(d)));
+                    it.SubItems.Add(Display.Size(d.TotalFreeSpace));
                     it.SubItems.Add("");
                     drivesList.Items.Add(it);
                 }
@@ -953,14 +1287,13 @@ namespace DiskUsage
         void FillDriveMenu()
         {
             btnDrive.DropDownItems.Clear();
-            foreach (var d in DriveInfo.GetDrives())
+            foreach (var d in Drives.Ready())
             {
                 try
                 {
-                    if (!d.IsReady) continue;
                     string root = d.RootDirectory.FullName;
                     string text = root + "  " + (string.IsNullOrEmpty(d.VolumeLabel) ? "" : d.VolumeLabel + "  ") +
-                                  "— вільно " + Fmt.Size(d.TotalFreeSpace) + " з " + Fmt.Size(d.TotalSize);
+                                  "— вільно " + Display.Size(d.TotalFreeSpace) + " з " + Display.Size(d.TotalSize);
                     var mi = new ToolStripMenuItem(text);
                     mi.Click += (s, e) => StartScan(root);
                     btnDrive.DropDownItems.Add(mi);
@@ -970,17 +1303,11 @@ namespace DiskUsage
             if (btnDrive.DropDownItems.Count == 0) btnDrive.DropDownItems.Add(new ToolStripMenuItem("(дисків не знайдено)") { Enabled = false });
         }
 
-        static string DriveTypeName(DriveType t)
+        void ScanSelectedDrive()
         {
-            switch (t)
-            {
-                case DriveType.Fixed: return "Локальний";
-                case DriveType.Removable: return "Знімний";
-                case DriveType.Network: return "Мережевий";
-                case DriveType.CDRom: return "CD/DVD";
-                case DriveType.Ram: return "RAM";
-                default: return t.ToString();
-            }
+            if (drivesList.SelectedItems.Count == 0) return;
+            var d = drivesList.SelectedItems[0].Tag as DriveInfo;
+            if (d != null) StartScan(d.RootDirectory.FullName);
         }
 
         void ChooseFolder()
@@ -1037,9 +1364,9 @@ namespace DiskUsage
             if (sc == null) return;
             string cur = sc.Current ?? "";
             if (cur.Length > 90) cur = "…" + cur.Substring(cur.Length - 89);
-            statusLabel.Text = string.Format("Сканування… {0:0}с   файлів: {1}   папок: {2}   обсяг: {3}   {4}",
-                stopwatch.Elapsed.TotalSeconds, Fmt.Num(Interlocked.Read(ref sc.FileCount)),
-                Fmt.Num(Interlocked.Read(ref sc.DirCount)), Fmt.Size(Interlocked.Read(ref sc.Bytes)), cur);
+            statusLabel.Text = string.Format("Сканування… {0:0}с   файлів: {1}   папок: {2}   на диску: {3}   {4}",
+                stopwatch.Elapsed.TotalSeconds, Display.Num(Interlocked.Read(ref sc.FileCount)),
+                Display.Num(Interlocked.Read(ref sc.DirCount)), Display.Size(Interlocked.Read(ref sc.Bytes)), cur);
         }
 
         void ScanDone(Scanner sc, Node root, Exception err)
@@ -1056,59 +1383,60 @@ namespace DiskUsage
             }
 
             rootNode = root;
+            recycledBytes = 0;
             SetScanningUi(false);
-
-            // Для кореня диска рахуємо, скільки зайнятого місця не вдалося побачити
-            driveUsed = -1;
-            try
-            {
-                if (root.Name.Length <= 3)
-                {
-                    var d = new DriveInfo(root.Name);
-                    driveUsed = d.TotalSize - d.TotalFreeSpace;
-                }
-            }
-            catch { }
+            RefreshDriveUsed();
 
             List<Node> big;
             lock (sc.BigFiles) big = new List<Node>(sc.BigFiles);
             big.Sort(Node.BySizeDesc);
-            if (big.Count > 5000) big.RemoveRange(5000, big.Count - 5000);
+            if (big.Count > TopFilesLimit) big.RemoveRange(TopFilesLimit, big.Count - TopFilesLimit);
             topFiles = big.ToArray();
-            filesSortCol = 1; filesSortAsc = false;
-            filesList.SelectedIndices.Clear();
-            filesList.VirtualListSize = topFiles.Length;
-            filesList.Invalidate();
+            filesSort.Column = FColSize; filesSort.Ascending = false;
+            filesList.ResetVirtual(topFiles.Length);
 
             FillExtList(sc);
-            folderSortCol = 1; folderSortAsc = false;
+            folderSort.Column = ColSize; folderSort.Ascending = false;
             tabs.SelectedTab = tabFolders;
             ShowNode(root);
 
-            string s = string.Format("{0}: {1} у {2} файлах, {3} папках за {4:0.0} с",
-                sc.Cancel ? "Перервано (частковий результат)" : "Готово",
-                Fmt.Size(root.Size), Fmt.Num(root.Files), Fmt.Num(root.Dirs), stopwatch.Elapsed.TotalSeconds);
-            if (sc.DeniedCount > 0) s += "   •   без доступу: " + Fmt.Num(sc.DeniedCount) + " папок";
-            if (sc.CloudCount > 0) s += "   •   хмарних файлів (не займають місця): " + Fmt.Num(sc.CloudCount);
-            statusLabel.Text = s;
+            var parts = new List<string>
+            {
+                string.Format("{0}: {1} на диску ({2} логічно) у {3} файлах, {4} папках за {5:0.0} с",
+                    root.Incomplete && sc.Cancel ? "Перервано — результат НЕПОВНИЙ" : "Готово",
+                    Display.Size(root.Size), Display.Size(root.Logical), Display.Num(root.Files), Display.Num(root.Dirs),
+                    stopwatch.Elapsed.TotalSeconds)
+            };
+            if (sc.ErrorDirs > 0) parts.Add("не прочитано папок: " + Display.Num(sc.ErrorDirs));
+            if (sc.HardlinkDuplicates > 0)
+                parts.Add("жорсткі посилання враховано один раз (" + Display.Num(sc.HardlinkDuplicates) + " повторів, " + Display.Size(sc.HardlinkBytes) + ")");
+            if (sc.CloudFiles > 0) parts.Add("хмарних файлів: " + Display.Num(sc.CloudFiles));
+            statusLabel.Text = string.Join("   •   ", parts);
             LoadDrives();
+        }
+
+        void RefreshDriveUsed()
+        {
+            driveUsed = -1;
+            if (rootNode == null || rootNode.Name.Length > 3) return; // лише коли скануємо цілий диск
+            try { driveUsed = Drives.Used(new DriveInfo(rootNode.Name)); } catch { }
         }
 
         void FillExtList(Scanner sc)
         {
             var rows = sc.Ext.Select(kv => new ExtRow { Ext = kv.Key, Size = kv.Value.Size, Count = kv.Value.Count }).ToList();
             long total = rows.Sum(r => r.Size);
-            foreach (var r in rows) r.Frac = total > 0 ? (double)r.Size / total : 0;
+            foreach (var r in rows) r.Share = total > 0 ? (double)r.Size / total : 0;
             rows.Sort((a, b) => b.Size.CompareTo(a.Size));
             extList.BeginUpdate();
             extList.Items.Clear();
             foreach (var r in rows.Take(1000))
             {
                 var it = new ListViewItem(r.Ext == "" ? "(без розширення)" : r.Ext, IconForExt(r.Ext)) { Tag = r };
-                it.SubItems.Add(Fmt.Size(r.Size));
+                it.SubItems.Add(Display.Size(r.Size));
                 it.SubItems.Add("");
-                it.SubItems.Add(Fmt.Num(r.Count));
-                it.SubItems.Add(r.Count > 0 ? Fmt.Size(r.Size / r.Count) : "");
+                it.SubItems.Add(Display.Num(r.Count));
+                it.SubItems.Add(r.Count > 0 ? Display.Size(r.Size / r.Count) : "");
                 extList.Items.Add(it);
             }
             extList.EndUpdate();
@@ -1120,35 +1448,20 @@ namespace DiskUsage
         {
             if (n == null) return;
             current = n;
-            var items = (n.Children ?? new Node[0]).ToArray();
-            Comparison<Node> cmp;
-            switch (folderSortCol)
-            {
-                case 0: cmp = (a, b) => string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase); break;
-                case 3: cmp = (a, b) => a.Files.CompareTo(b.Files); break;
-                case 4: cmp = (a, b) => a.Dirs.CompareTo(b.Dirs); break;
-                default: cmp = (a, b) => a.Size.CompareTo(b.Size); break;
-            }
-            bool asc = folderSortAsc;
-            Array.Sort(items, (a, b) => asc ? cmp(a, b) : cmp(b, a));
-            curItems = items;
+            curItems = (n.Children ?? Node.None).ToArray();
+            folderSort.Apply(curItems, FolderComparer);
 
             suppressSelect = true;
-            folderList.SelectedIndices.Clear();
-            folderList.VirtualListSize = curItems.Length;
-            folderList.Invalidate();
+            folderList.ResetVirtual(curItems.Length);
             suppressSelect = false;
 
             treemap.Root = n;
-            if (select != null)
+            int idx = select != null ? Array.IndexOf(curItems, select) : -1;
+            if (idx >= 0)
             {
-                int idx = Array.IndexOf(curItems, select);
-                if (idx >= 0)
-                {
-                    folderList.SelectedIndices.Add(idx);
-                    folderList.EnsureVisible(idx);
-                    folderList.FocusedItem = folderList.Items[idx];
-                }
+                folderList.SelectedIndices.Add(idx);
+                folderList.EnsureVisible(idx);
+                folderList.FocusedItem = folderList.Items[idx];
             }
             else if (curItems.Length > 0)
             {
@@ -1161,23 +1474,34 @@ namespace DiskUsage
         void UpdatePathLabel()
         {
             if (current == null) return;
-            string t = current.FullPath + "     " + Fmt.Size(current.Size) +
-                       "   •   файлів: " + Fmt.Num(current.Files) + "   •   папок: " + Fmt.Num(current.Dirs);
-            if (current == rootNode && driveUsed > 0)
+            var parts = new List<string>
             {
-                long hidden = driveUsed - rootNode.Size;
-                t += "   •   зайнято на диску: " + Fmt.Size(driveUsed);
-                if (hidden > 0) t += " (не видно " + Fmt.Size(hidden) + ": системні/недоступні файли, тіньові копії)";
+                current.FullPath + "     " + Display.Size(current.Size) + " на диску",
+                "логічно: " + Display.Size(current.Logical),
+                "файлів: " + Display.Num(current.Files),
+                "папок: " + Display.Num(current.Dirs)
+            };
+            if (current.Problem != null) parts.Add("⚠ " + current.Problem + (current.Error != 0 || current.Incomplete ? " — цифри неповні" : ""));
+            if (current == rootNode && !rootNode.Incomplete && driveUsed > 0)
+            {
+                // Не скановане місце: системні метадані, недоступні папки, тіньові копії, кошик з цього сеансу
+                long outside = driveUsed - rootNode.Size - recycledBytes;
+                parts.Add("зайнято на диску: " + Display.Size(driveUsed));
+                if (recycledBytes > 0) parts.Add("у кошику з цього сеансу: " + Display.Size(recycledBytes));
+                parts.Add(outside >= 0
+                    ? "поза скануванням: " + Display.Size(outside) + " (системні/недоступні файли, тіньові копії)"
+                    : "знайдено на " + Display.Size(-outside) + " більше, ніж зайнято (диск змінився під час сканування?)");
             }
-            pathLabel.Text = t;
+            pathLabel.Text = string.Join("   •   ", parts);
         }
 
         void ShowNodeStatus(Node n)
         {
             if (scanning || n == null) return;
-            string pct = current != null && current.Size > 0 ? "  (" + Fmt.Pct((double)n.Size / current.Size) + ")" : "";
-            statusLabel.Text = n.FullPath + (n.IsGroup ? "  " + n.Name : "") + "   —   " + Fmt.Size(n.Size) + pct +
-                               (n.IsDir ? "   •   файлів: " + Fmt.Num(n.Files) : "") + (n.Denied ? "   •   НЕМАЄ ДОСТУПУ" : "");
+            string pct = current != null && current.Size > 0 ? "  (" + Display.Pct((double)n.Size / current.Size) + ")" : "";
+            statusLabel.Text = n.FullPath + (n.IsGroup ? "  " + n.Name : "") + "   —   " + Display.Size(n.Size) + " на диску" + pct +
+                               (n.IsDir ? "   •   файлів: " + Display.Num(n.Files) : "") +
+                               (n.Problem != null ? "   •   ⚠ " + n.Problem : "");
         }
 
         void GoUp()
@@ -1192,6 +1516,7 @@ namespace DiskUsage
             else if (!n.IsGroup) ShowInExplorer(n);
         }
 
+        /// <summary>Папку відкриває в дереві, файл — показує виділеним у його папці.</summary>
         void GoToNode(Node n)
         {
             if (n == null) return;
@@ -1202,48 +1527,22 @@ namespace DiskUsage
 
         void OnTreemapClick(Node n)
         {
-            Node c = n;
-            while (c != null && c.Parent != current) c = c.Parent;
+            Node child = n;
+            while (child != null && child.Parent != current) child = child.Parent;
             suppressSelect = true;
             folderList.SelectedIndices.Clear();
-            if (c != null)
-            {
-                int idx = Array.IndexOf(curItems, c);
-                if (idx >= 0) { folderList.SelectedIndices.Add(idx); folderList.EnsureVisible(idx); }
-            }
+            int idx = child != null ? Array.IndexOf(curItems, child) : -1;
+            if (idx >= 0) { folderList.SelectedIndices.Add(idx); folderList.EnsureVisible(idx); }
             suppressSelect = false;
             treemap.Selected = n;
             ShowNodeStatus(n);
         }
 
-        Node SelectedFolderNode()
+        static Node SelectedNode(ListView lv, Node[] items)
         {
-            if (folderList.SelectedIndices.Count == 0) return null;
-            int i = folderList.SelectedIndices[0];
-            return i < curItems.Length ? curItems[i] : null;
-        }
-
-        Node SelectedFileNode()
-        {
-            if (filesList.SelectedIndices.Count == 0) return null;
-            int i = filesList.SelectedIndices[0];
-            return i < topFiles.Length ? topFiles[i] : null;
-        }
-
-        void SortTopFiles()
-        {
-            Comparison<Node> cmp;
-            switch (filesSortCol)
-            {
-                case 0: cmp = (a, b) => string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase); break;
-                case 2: cmp = (a, b) => a.Modified.CompareTo(b.Modified); break;
-                case 3: cmp = (a, b) => string.Compare(a.Parent.FullPath, b.Parent.FullPath, StringComparison.CurrentCultureIgnoreCase); break;
-                default: cmp = (a, b) => a.Size.CompareTo(b.Size); break;
-            }
-            bool asc = filesSortAsc;
-            Array.Sort(topFiles, (a, b) => asc ? cmp(a, b) : cmp(b, a));
-            filesList.SelectedIndices.Clear();
-            filesList.Invalidate();
+            if (lv.SelectedIndices.Count == 0) return null;
+            int i = lv.SelectedIndices[0];
+            return i < items.Length ? items[i] : null;
         }
 
         // ─── Дії ───
@@ -1251,77 +1550,79 @@ namespace DiskUsage
         void OnCtxOpening(object sender, CancelEventArgs e)
         {
             var src = ctx.SourceControl;
-            ctxNode = src == folderList ? SelectedFolderNode()
-                    : src == filesList ? SelectedFileNode()
+            ctxNode = src == folderList ? SelectedNode(folderList, curItems)
+                    : src == filesList ? SelectedNode(filesList, topFiles)
                     : src == treemap ? treemap.Selected : null;
             if (ctxNode == null) { e.Cancel = true; return; }
-            bool real = !ctxNode.IsGroup;
             miGo.Visible = src != folderList;
             miGo.Text = ctxNode.IsDir ? "Перейти в цю папку" : "Перейти до файлу в дереві";
-            miOpen.Enabled = real;
-            miExplorer.Enabled = true;
-            miDelete.Enabled = real && ctxNode.Parent != null && !scanning;
+            miOpen.Enabled = !ctxNode.IsGroup;
+            miDelete.Enabled = !ctxNode.IsGroup && ctxNode.Parent != null && !scanning;
+        }
+
+        /// <summary>Провідник і кошик не працюють зі шляхами довше MAX_PATH — попереджаємо замість тихої помилки.</summary>
+        bool ShellCanHandle(string path)
+        {
+            if (path.Length <= ShellMaxPath) return true;
+            try { Clipboard.SetText(path); } catch { }
+            MessageBox.Show(this, "Шлях довший за 260 символів — Провідник і кошик Windows з ним не працюють.\n" +
+                                  "Шлях скопійовано в буфер обміну.\n\n" + path, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return false;
+        }
+
+        void ShellStart(string file, string args)
+        {
+            try { Process.Start(new ProcessStartInfo(file, args ?? "") { UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
 
         void OpenNode(Node n)
         {
-            if (n == null) return;
-            if (n.IsDir && ReferenceEquals(ctx.SourceControl, treemap)) { ShowNode(n); return; }
-            try { Process.Start(new ProcessStartInfo(n.IsGroup ? n.Parent.FullPath : n.FullPath) { UseShellExecute = true }); }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            if (n == null || n.IsGroup || !ShellCanHandle(n.FullPath)) return;
+            ShellStart(n.FullPath, null);
         }
 
         void ShowInExplorer(Node n)
         {
-            if (n == null) return;
-            try
-            {
-                if (n.IsGroup) Process.Start("explorer.exe", "\"" + n.Parent.FullPath + "\"");
-                else Process.Start("explorer.exe", "/select,\"" + n.FullPath + "\"");
-            }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            if (n == null || !ShellCanHandle(n.ShellPath)) return;
+            if (n.IsGroup) ShellStart("explorer.exe", "\"" + n.ShellPath + "\"");
+            else ShellStart("explorer.exe", "/select,\"" + n.FullPath + "\"");
         }
 
         void DeleteNode(Node n)
         {
             if (n == null || n.IsGroup || n.Parent == null || scanning) return;
             string path = n.FullPath;
-            var r = MessageBox.Show(this,
-                "Перемістити в кошик?\n\n" + path + "\n\nРозмір: " + Fmt.Size(n.Size) +
-                (n.IsDir ? "\nФайлів: " + Fmt.Num(n.Files) : ""),
-                "Видалення", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
-            if (r != DialogResult.Yes) return;
+            if (!ShellCanHandle(path)) return;
 
-            try
+            bool recyclable = Drives.HasRecycleBin(path);
+            string what = path + "\n\nНа диску: " + Display.Size(n.Size) + (n.IsDir ? "\nФайлів: " + Display.Num(n.Files) : "");
+            string question = recyclable
+                ? "Перемістити в кошик?\n\n" + what
+                : "⚠ На цьому диску немає кошика (мережевий або знімний диск).\nОб'єкт буде видалено НАЗАВЖДИ.\n\n" + what + "\n\nВидалити безповоротно?";
+            if (MessageBox.Show(this, question, recyclable ? "Видалення в кошик" : "Безповоротне видалення",
+                                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+
+            bool aborted;
+            int rc = Native.MoveToRecycleBin(Handle, path, out aborted);
+            bool stillExists = File.Exists(path) || Directory.Exists(path);
+            if (stillExists)
             {
-                if (n.IsDir) FileSystem.DeleteDirectory(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-                else FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-            }
-            catch (OperationCanceledException) { return; }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, "Не вдалося видалити:\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (aborted) { statusLabel.Text = "Видалення скасовано: " + path; return; }
+                MessageBox.Show(this, "Не вдалося видалити повністю (код " + rc + "):\n" + path +
+                                      "\n\nЯкщо частину вмісту видалено, натисніть «Пересканувати», щоб оновити цифри.",
+                                Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
-            // Оновлюємо дерево без повторного сканування
-            Node p = n.Parent;
-            p.Children = p.Children.Where(c => c != n).ToArray();
-            for (Node a = p; a != null; a = a.Parent)
-            {
-                a.Size -= n.Size;
-                a.Files -= n.Files;
-                if (n.IsDir) a.Dirs -= n.Dirs + 1;
-                if (a.Children != null) Array.Sort(a.Children, Node.BySizeDesc);
-            }
+            n.Detach();
+            if (recyclable) recycledBytes += n.Size;
+            RefreshDriveUsed();
             topFiles = topFiles.Where(f => !f.IsUnder(n)).ToArray();
-            filesList.SelectedIndices.Clear();
-            filesList.VirtualListSize = topFiles.Length;
-            filesList.Invalidate();
-
-            Node show = current != null && current.IsUnder(n) ? p : current;
-            ShowNode(show);
-            statusLabel.Text = "У кошик: " + path + " (" + Fmt.Size(n.Size) + "). Статистика за типами оновиться після пересканування.";
+            filesList.ResetVirtual(topFiles.Length);
+            ShowNode(current != null && current.IsUnder(n) ? n.Parent : current);
+            statusLabel.Text = (recyclable ? "У кошик: " : "Видалено назавжди: ") + path + " (" + Display.Size(n.Size) + ")";
         }
 
         static bool IsAdmin()
@@ -1333,6 +1634,7 @@ namespace DiskUsage
         void RestartAsAdmin()
         {
             var psi = new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = true, Verb = "runas" };
+            // «C:\» треба передати як "C:\\", інакше \" екранує лапку
             if (rootNode != null) psi.Arguments = "\"" + rootNode.Name.TrimEnd('\\') + (rootNode.Name.Length <= 3 ? "\\\\" : "") + "\"";
             try
             {
