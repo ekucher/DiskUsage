@@ -368,12 +368,38 @@ namespace DiskUsage
         /// справжній розмір окремо. Решті файлів вистачає AllocationSize з переліку, без додаткових звернень.</summary>
         public static long OnDiskSize(string fullPath, DirEntry e)
         {
-            bool wofTag = (e.Attributes & ATTR_REPARSE) != 0 && e.ReparseTag == TAG_WOF;
+            bool reparse = (e.Attributes & ATTR_REPARSE) != 0;
+            bool wofTag = reparse && e.ReparseTag == TAG_WOF;
             if (!wofTag && (e.Allocated != 0 || e.Logical <= 1024 ||
                             (e.Attributes & (ATTR_SPARSE | ATTR_COMPRESSED | ATTR_CLOUD_ONLY)) != 0))
                 return e.Allocated;
+            // Тег відомий і не WOF (WCI, ProjFS, dedup тощо): це не стиснення WOF, зайве відкриття файла ні до чого
+            if (!wofTag && reparse && e.ReparseTag != 0) return e.Allocated;
+            // WOF існує лише на локальних томах; сервери SMB/NAS нерідко віддають AllocationSize = 0 для всіх файлів,
+            // і додаткове відкриття кожного з них було б дуже повільним
+            if (!wofTag && IsRemotePath(fullPath)) return e.Allocated;
             long size = CompressedFileSize(fullPath);
             return size >= 0 ? size : e.Allocated;
+        }
+
+        static readonly ConcurrentDictionary<string, bool> remoteDrives = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        const uint DRIVE_REMOTE = 4;
+
+        /// <summary>Чи лежить шлях на мережевому ресурсі (UNC або відображений диск). Результат для диска кешується.</summary>
+        static bool IsRemotePath(string path)
+        {
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return true;
+            if (path.StartsWith(@"\\?\")) path = path.Substring(4);
+            else if (path.StartsWith(@"\\")) return true;
+            if (path.Length < 2 || path[1] != ':') return false;
+            string root = path.Substring(0, 2) + "\\";
+            bool remote;
+            if (!remoteDrives.TryGetValue(root, out remote))
+            {
+                remote = GetDriveTypeW(root) == DRIVE_REMOTE;
+                remoteDrives[root] = remote;
+            }
+            return remote;
         }
 
         public static string LongPath(string p)
@@ -710,10 +736,12 @@ namespace DiskUsage
                     continue;
                 }
 
-                long size = Native.OnDiskSize(path + e.Name, e), logical = e.Logical;
+                long size, logical = e.Logical;
                 if ((e.Attributes & Native.ATTR_CLOUD_ONLY) != 0) Interlocked.Increment(ref CloudFiles);
-                if (!FirstSighting(e.FileId))
+                if (FirstSighting(e.FileId)) size = Native.OnDiskSize(path + e.Name, e);   // повтор жорсткого посилання файла не відкриваємо
+                else
                 {
+                    size = e.Allocated;
                     Interlocked.Increment(ref HardlinkDuplicates);
                     Interlocked.Add(ref HardlinkBytes, size);
                     size = 0; logical = 0;
@@ -3128,7 +3156,7 @@ namespace DiskUsage
             Cursor = Cursors.Default;
             // За час читання дерево могли пересканувати або групу — видалити разом із папкою
             if (rootNode == null || !g.IsUnder(rootNode) || !g.Parent.Children.Contains(g)) return;
-            if (g.Children == null) g.Children = files;
+            lock (treeLock) { if (g.Children == null) g.Children = files; }
             ShowNode(g);
             long listed = files.Sum(f => f.Size);
             string text = "Дрібних файлів: " + Display.Num(files.Length) + ", " + Display.Size(listed) + " на диску";
@@ -3345,24 +3373,29 @@ namespace DiskUsage
         void RemoveFromTree(Node n)
         {
             Node group = n.Parent.IsGroup ? n.Parent : null;
-            if (group != null)
+            Node show;
+            // Замок treeLock: фоновий потік може саме серіалізувати це дерево у знімок
+            lock (treeLock)
             {
-                // Розмір групи зі сканування не містить повторів жорстких посилань, а перелік — містить:
-                // не віднімаємо більше, ніж є в групі, щоб підсумки предків не стали меншими за правду
-                n.Size = Math.Min(n.Size, Math.Max(0, group.Size));
-                n.Logical = Math.Min(n.Logical, Math.Max(0, group.Logical));
-            }
-            n.Detach();
-            Node show = current != null && current.IsUnder(n) ? n.Parent : current;
-            if (group != null)
-            {
-                if (group.Children.Length == 0)
+                if (group != null)
                 {
-                    group.Files = Math.Max(0, group.Files);
-                    group.Detach();
-                    if (show == group) show = group.Parent;
+                    // Розмір групи зі сканування не містить повторів жорстких посилань, а перелік — містить:
+                    // не віднімаємо більше, ніж є в групі, щоб підсумки предків не стали меншими за правду
+                    n.Size = Math.Min(n.Size, Math.Max(0, group.Size));
+                    n.Logical = Math.Min(n.Logical, Math.Max(0, group.Logical));
                 }
-                else group.Name = Scanner.SmallFilesGroupName(Math.Max(0, group.Files));
+                n.Detach();
+                show = current != null && current.IsUnder(n) ? n.Parent : current;
+                if (group != null)
+                {
+                    if (group.Children.Length == 0)
+                    {
+                        group.Files = Math.Max(0, group.Files);
+                        group.Detach();
+                        if (show == group) show = group.Parent;
+                    }
+                    else group.Name = Scanner.SmallFilesGroupName(Math.Max(0, group.Files));
+                }
             }
             RefreshDriveUsed();
             RemoveFromTopFiles(n);
@@ -3420,11 +3453,20 @@ namespace DiskUsage
 
             bool aborted;
             int rc;
+            // Якщо призначення вже існувало, його наявність після операції нічого не доводить (користувач міг вибрати «Пропустити»):
+            // тоді порівнюємо вміст джерела до й після
+            bool destExisted = File.Exists(dest) || Directory.Exists(dest);
+            long entriesBefore = destExisted && n.IsDir ? CountEntries(path) : -1;
             Cursor = Cursors.WaitCursor;
             try { rc = Native.MoveToFolder(Handle, path, target, out aborted); }
             finally { Cursor = Cursors.Default; }
             bool stillExists = File.Exists(path) || Directory.Exists(path);
             bool arrived = File.Exists(dest) || Directory.Exists(dest);
+            if (arrived && destExisted && stillExists && n.IsDir)
+            {
+                long entriesAfter = CountEntries(path);
+                if (entriesBefore >= 0 && entriesAfter == entriesBefore) arrived = false;   // з джерела нічого не зникло: нічого не переміщено
+            }
 
             if (!stillExists)
             {
@@ -3448,6 +3490,19 @@ namespace DiskUsage
             statusLabel.Text = (aborted ? "Переміщення скасовано: " : "Не вдалося перемістити (" + reason + "): ") + path;
             if (!aborted)
                 MessageBox.Show(this, "Не вдалося перемістити: " + reason + "\n" + path, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+
+        /// <summary>Кількість об'єктів у папці з усіма вкладеними; -1 — не вдалося порахувати.</summary>
+        static long CountEntries(string dir)
+        {
+            try
+            {
+                long c = 0;
+                foreach (string s in Directory.EnumerateFileSystemEntries(dir, "*", SearchOption.AllDirectories)) c++;
+                return c;
+            }
+            catch (IOException) { return -1; }
+            catch (UnauthorizedAccessException) { return -1; }
         }
 
         static bool IsAdmin()

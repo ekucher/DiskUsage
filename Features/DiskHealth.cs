@@ -43,7 +43,7 @@ namespace DiskUsage
         const uint SMART_RCV_DRIVE_DATA = 0x7C088;
 
         const int StorageDeviceProperty = 0, StorageAdapterProtocolSpecificProperty = 49,
-                  StorageDeviceProtocolSpecificProperty = 50, StorageDeviceTemperatureProperty = 55;
+                  StorageDeviceSeekPenaltyProperty = 7, StorageDeviceProtocolSpecificProperty = 50, StorageDeviceTemperatureProperty = 55;
         const int ProtocolTypeNvme = 3, NVMeDataTypeLogPage = 2, NvmeLogSmartHealth = 0x02, NvmeLogSize = 512;
         const int BusTypeAta = 3, BusTypeRaid = 8, BusTypeSata = 11, BusTypeNvme = 17;
         const int ERROR_ACCESS_DENIED = 5;
@@ -140,6 +140,7 @@ namespace DiskUsage
             public string AtaSource;
             public string AtaError;
             public bool? PredictFailure;
+            public bool? Ssd;                      // немає штрафу на позиціонування (IncursSeekPenalty = 0); null — невідомо
             public int? TempWarning, TempCritical;
         }
 
@@ -165,6 +166,8 @@ namespace DiskUsage
                         f.Bus = BitConverter.ToInt32(d, 28);
                         info.Model = (DescriptorString(d, 12) + " " + DescriptorString(d, 16)).Trim();
                     }
+                    byte[] sp = QueryProperty(h, StorageDeviceSeekPenaltyProperty, 0, null, 12);   // DEVICE_SEEK_PENALTY_DESCRIPTOR
+                    if (sp != null) f.Ssd = sp[8] == 0;
                     ReadTemperature(h, info, f);
                     f.NvmeLog = ReadNvmeSmart(h, out f.NvmeError);
                     if (f.NvmeLog == null && !LooksNvme(f, info)) ReadPredictFailure(h, f);
@@ -191,7 +194,7 @@ namespace DiskUsage
 
             var sources = new List<string>();
             if (f.NvmeLog != null) { ApplyNvme(info, f.NvmeLog); sources.Add("NVMe SMART log"); }
-            else if (f.Ata != null) { ApplyAta(info, f.Ata); sources.Add(f.AtaSource); }
+            else if (f.Ata != null) { ApplyAta(info, f.Ata, f.Ssd); sources.Add(f.AtaSource); }
             if (w != null) { ApplyWmi(info, w); sources.Add("Windows (MSFT_PhysicalDisk)"); }
             info.Source = string.Join(" + ", sources.ToArray());
 
@@ -414,7 +417,7 @@ namespace DiskUsage
             return null;
         }
 
-        static void ApplyAta(HealthInfo info, List<AtaAttr> attrs)
+        static void ApplyAta(HealthInfo info, List<AtaAttr> attrs, bool? ssd)
         {
             AtaAttr? a;
             if ((a = Find(attrs, 5)) != null) info.ReallocatedSectors = a.Value.Raw & 0xFFFFFFFF;
@@ -429,12 +432,13 @@ namespace DiskUsage
                 if ((a = Find(attrs, 194)) == null) a = Find(attrs, 190);
                 if (a != null) { int t = (int)(a.Value.Raw & 0xFF); if (t > 0 && t < 120) info.TemperatureC = t; }
             }
-            // Знос SSD: 231 (SSD Life Left) або 233 (Media Wearout Indicator) — нормалізоване значення = залишок ресурсу у %
-            if ((a = Find(attrs, 231)) != null || (a = Find(attrs, 233)) != null)
-            {
-                int left = a.Value.Current;
-                if (left > 0 && left <= 100) info.PercentUsed = 100 - left;
-            }
+            // Знос SSD: 231 (SSD Life Left) або 233 (Media Wearout Indicator) — нормалізоване значення = залишок ресурсу у %.
+            // У деяких HDD (Seagate) атрибут 231 — температура, тому 231 беремо лише коли диск точно SSD,
+            // а 233 — коли диск не є точно HDD; значення поза 1–100 відкидаємо й пробуємо наступний атрибут.
+            int left = 0;
+            if (ssd == true && (a = Find(attrs, 231)) != null && a.Value.Current > 0 && a.Value.Current <= 100) left = a.Value.Current;
+            else if (ssd != false && (a = Find(attrs, 233)) != null && a.Value.Current > 0 && a.Value.Current <= 100) left = a.Value.Current;
+            if (left > 0) info.PercentUsed = 100 - left;
             // Записано / прочитано: 241/242 у більшості SSD рахуються в LBA по 512 байт
             if ((a = Find(attrs, 241)) != null) info.DataWrittenBytes = Mul(a.Value.Raw, 512);
             if ((a = Find(attrs, 242)) != null) info.DataReadBytes = Mul(a.Value.Raw, 512);

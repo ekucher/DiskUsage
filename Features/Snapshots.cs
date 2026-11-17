@@ -52,37 +52,62 @@ namespace DiskUsage
 
         // ───────────────────────────── Збереження ─────────────────────────────
 
+        /// <summary>Серіалізоване (ще не стиснене) дерево: його можна зберегти на диск пізніше, без доступу до живого дерева.</summary>
+        public sealed class Captured
+        {
+            public string Root;
+            public DateTime Taken;
+            public long TotalSize, Files, Dirs, NodeCount;
+            public byte[] Data;
+        }
+
+        /// <summary>Швидко серіалізує дерево в пам'ять (без стиснення й без диска). Викликати, поки дерево ніхто не змінює.</summary>
+        public static Captured Capture(Node root, DateTime taken)
+        {
+            if (root == null) throw new ArgumentNullException("root");
+            long count = CountNodes(root, 0);
+            var ms = new MemoryStream();
+            byte[] m = Encoding.ASCII.GetBytes(Magic);
+            ms.Write(m, 0, m.Length);
+            ms.WriteByte(Version);
+            WriteStr(ms, root.Name ?? "");
+            WriteVar(ms, (ulong)taken.Ticks);
+            WriteSigned(ms, root.Size);
+            WriteSigned(ms, root.Files);
+            WriteSigned(ms, root.Dirs);
+            WriteVar(ms, (ulong)count);
+            WriteNode(ms, root);
+            ms.WriteByte(EndMarker);
+            return new Captured
+            {
+                Root = root.Name, Taken = taken, TotalSize = root.Size, Files = root.Files, Dirs = root.Dirs,
+                NodeCount = count, Data = ms.ToArray()
+            };
+        }
+
         /// <summary>Записує знімок атомарно (тимчасовий файл + перейменування).</summary>
         public static SnapshotInfo Save(Node root, DateTime taken)
         {
-            if (root == null) throw new ArgumentNullException("root");
+            return Save(Capture(root, taken));
+        }
+
+        /// <summary>Стискає й записує вже серіалізований знімок атомарно (тимчасовий файл + перейменування).</summary>
+        public static SnapshotInfo Save(Captured c)
+        {
+            if (c == null) throw new ArgumentNullException("c");
             Directory.CreateDirectory(Store);
 
-            string baseName = MakeBaseName(root.Name, taken);
+            string baseName = MakeBaseName(c.Root, c.Taken);
             string path = Path.Combine(Store, baseName + Ext);
             for (int i = 2; System.IO.File.Exists(path); i++)
                 path = Path.Combine(Store, baseName + "-" + i + Ext);
             string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
-            long count = CountNodes(root, 0);
             try
             {
                 using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 using (var gz = new GZipStream(fs, CompressionMode.Compress))
-                using (var bs = new BufferedStream(gz, 1 << 16))
-                {
-                    byte[] m = Encoding.ASCII.GetBytes(Magic);
-                    bs.Write(m, 0, m.Length);
-                    bs.WriteByte(Version);
-                    WriteStr(bs, root.Name ?? "");
-                    WriteVar(bs, (ulong)taken.Ticks);
-                    WriteSigned(bs, root.Size);
-                    WriteSigned(bs, root.Files);
-                    WriteSigned(bs, root.Dirs);
-                    WriteVar(bs, (ulong)count);
-                    WriteNode(bs, root);
-                    bs.WriteByte(EndMarker);
-                }
+                    gz.Write(c.Data, 0, c.Data.Length);
                 System.IO.File.Move(tmp, path);
             }
             catch
@@ -93,9 +118,29 @@ namespace DiskUsage
 
             return new SnapshotInfo
             {
-                File = path, Root = root.Name, Taken = taken, TotalSize = root.Size,
-                Files = root.Files, Dirs = root.Dirs, NodeCount = count
+                File = path, Root = c.Root, Taken = c.Taken, TotalSize = c.TotalSize,
+                Files = c.Files, Dirs = c.Dirs, NodeCount = c.NodeCount
             };
+        }
+
+        /// <summary>Видаляє залишки перерваного запису (*.tmp) старші за десять хвилин; свіжі можуть бути ще в роботі.</summary>
+        static void CleanStaleTemp()
+        {
+            try
+            {
+                foreach (string f in Directory.GetFiles(Store, "*" + Ext + ".*.tmp"))
+                {
+                    try
+                    {
+                        if (DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(f) > TimeSpan.FromMinutes(10))
+                            System.IO.File.Delete(f);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         static long CountNodes(Node n, int depth)
@@ -130,6 +175,7 @@ namespace DiskUsage
         {
             var res = new List<SnapshotInfo>();
             if (!Directory.Exists(Store)) return res;
+            CleanStaleTemp();
             string want = NormRoot(root);
             string[] files;
             try { files = Directory.GetFiles(Store, "*" + Ext); }
@@ -259,9 +305,10 @@ namespace DiskUsage
             }
             else
             {
-                var kids = new Node[(int)cc];
-                for (int i = 0; i < kids.Length; i++) kids[i] = ReadNode(s, n, depth + 1, ref budget, file);
-                n.Children = kids;
+                // Кількість узято з файла: не виділяємо масив одразу на весь заявлений обсяг (на зіпсованому файлі це OOM)
+                var kids = new List<Node>((int)Math.Min(cc, 1024UL));
+                for (ulong i = 0; i < cc; i++) kids.Add(ReadNode(s, n, depth + 1, ref budget, file));
+                n.Children = kids.ToArray();
             }
             return n;
         }
