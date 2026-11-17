@@ -1856,9 +1856,9 @@ namespace DiskUsage
         void BuildFoldersTab()
         {
             folderList = new BufferedListView { VirtualMode = true, SmallImageList = icons, ContextMenuStrip = ctx };
-            folderList.Columns.Add("Назва", Dpi(250));
+            folderList.Columns.Add("Назва", Dpi(220));
             folderList.Columns.Add("На диску", Dpi(80), HorizontalAlignment.Right);
-            folderList.Columns.Add("Частка", Dpi(150));
+            folderList.Columns.Add("Частка", Dpi(120));
             folderList.Columns.Add("Логічний", Dpi(80), HorizontalAlignment.Right);
             folderList.Columns.Add("Файлів", Dpi(80), HorizontalAlignment.Right);
             folderList.Columns.Add("Папок", Dpi(65), HorizontalAlignment.Right);
