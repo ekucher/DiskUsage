@@ -195,7 +195,7 @@ namespace DiskUsage
                     if (e.FileId != 0 && e.FileId != Native.FILE_INVALID_FILE_ID && !seenIds.Add(e.FileId)) continue;
                     DateTime mod = DateTime.MinValue;
                     try { if (e.LastWrite > 0) mod = DateTime.FromFileTime(e.LastWrite); } catch (ArgumentException) { }
-                    files.Add(new DuplicateFile { Path = dir + e.Name, Size = e.Logical, Allocated = e.Allocated, Modified = mod });
+                    files.Add(new DuplicateFile { Path = dir + e.Name, Size = e.Logical, Allocated = Native.OnDiskSize(dir + e.Name, e), Modified = mod });
                     res.FilesScanned++;
                     seen++;
                 }

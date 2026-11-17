@@ -197,14 +197,25 @@ namespace DiskUsage
             w.Write(NewLine);
         }
 
-        /// <summary>RFC 4180: поле в лапках, якщо містить роздільник, лапки або перенос рядка; лапки подвоюються.</summary>
+        /// <summary>RFC 4180: поле в лапках, якщо містить роздільник, лапки або перенос рядка; лапки подвоюються.
+        /// Захист від формул: текст, що починається з = + - @ (або табуляції чи CR), Excel виконав би як формулу,
+        /// тож перед ним ставиться апостроф. Числа (зокрема від'ємні) лишаються числами.</summary>
         static string CsvField(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
+            if (LooksLikeFormula(s)) s = "'" + s;
             if (s.IndexOf(';') < 0 && s.IndexOf(',') < 0 && s.IndexOf('"') < 0 &&
                 s.IndexOf('\r') < 0 && s.IndexOf('\n') < 0)
                 return s;
             return "\"" + s.Replace("\"", "\"\"") + "\"";
+        }
+
+        static bool LooksLikeFormula(string s)
+        {
+            char c = s[0];
+            if (c != '=' && c != '+' && c != '-' && c != '@' && c != '\t' && c != '\r') return false;
+            double number;
+            return !double.TryParse(s, NumberStyles.Float, Inv, out number) && !double.TryParse(s, NumberStyles.Float, CsvNumbers, out number);
         }
 
         static void WriteTreeRows(TextWriter w, Node n, int depth, int maxDepth, long rootSize)

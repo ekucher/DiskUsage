@@ -1,4 +1,4 @@
-// Disk Usage — показує, що займає місце на дисках Windows.
+﻿// Disk Usage — показує, що займає місце на дисках Windows.
 // Збірка: build.cmd (потрібен лише .NET Framework 4.x, який є в кожній Windows 10/11; мова — C# 5).
 // Опис можливостей, правил підрахунку й обмежень — у README.md.
 
@@ -21,7 +21,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Disk Usage")]
 [assembly: System.Reflection.AssemblyProduct("Disk Usage")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
 
 namespace DiskUsage
 {
@@ -188,13 +188,16 @@ namespace DiskUsage
     {
         public const uint ATTR_DIRECTORY = 0x10;
         public const uint ATTR_NORMAL = 0x80;
+        public const uint ATTR_SPARSE = 0x200;
         public const uint ATTR_REPARSE = 0x400;
+        public const uint ATTR_COMPRESSED = 0x800;
         public const uint ATTR_OFFLINE = 0x1000;
         public const uint ATTR_RECALL_ON_OPEN = 0x40000;
         public const uint ATTR_RECALL_ON_DATA_ACCESS = 0x400000;
         public const uint ATTR_CLOUD_ONLY = ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS;
         public const uint TAG_MOUNT_POINT = 0xA0000003;
         public const uint TAG_SYMLINK = 0xA000000C;
+        public const uint TAG_WOF = 0x80000017;      // файл стиснено через WOF (CompactOS, compact /exe)
 
         public const long FILE_INVALID_FILE_ID = -1;
         public const int ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3, ERROR_ACCESS_DENIED = 5, ERROR_NO_MORE_FILES = 18;
@@ -342,6 +345,35 @@ namespace DiskUsage
             {
                 FindClose(h);
             }
+        }
+
+        // ── Розмір на диску файлів, стиснених через WOF ──
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetCompressedFileSizeW(string path, out uint high);
+
+        /// <summary>Скільки файл займає на диску за GetCompressedFileSizeW; -1 — не вдалося дізнатися.</summary>
+        public static long CompressedFileSize(string fullPath)
+        {
+            uint high;
+            uint low = GetCompressedFileSizeW(LongPath(fullPath), out high);
+            if (low == 0xFFFFFFFF && Marshal.GetLastWin32Error() != 0) return -1;
+            return ((long)high << 32) | low;
+        }
+
+        /// <summary>Розмір файлу на диску. Файли, стиснені через WOF (CompactOS, compact /exe:xpress|lzx), у переліку
+        /// папки мають AllocationSize = 0: дані лежать в окремому потоці, а фільтр WOF ховає і reparse point, і його тег.
+        /// Тому такий файл упізнаємо за тегом IO_REPARSE_TAG_WOF (якщо його видно) або за нульовим виділенням
+        /// у файлу, який не вміщається в запис MFT і не є розрідженим, NTFS-стисненим чи хмарним, — і питаємо
+        /// справжній розмір окремо. Решті файлів вистачає AllocationSize з переліку, без додаткових звернень.</summary>
+        public static long OnDiskSize(string fullPath, DirEntry e)
+        {
+            bool wofTag = (e.Attributes & ATTR_REPARSE) != 0 && e.ReparseTag == TAG_WOF;
+            if (!wofTag && (e.Allocated != 0 || e.Logical <= 1024 ||
+                            (e.Attributes & (ATTR_SPARSE | ATTR_COMPRESSED | ATTR_CLOUD_ONLY)) != 0))
+                return e.Allocated;
+            long size = CompressedFileSize(fullPath);
+            return size >= 0 ? size : e.Allocated;
         }
 
         public static string LongPath(string p)
@@ -666,7 +698,7 @@ namespace DiskUsage
                     continue;
                 }
 
-                long size = e.Allocated, logical = e.Logical;
+                long size = Native.OnDiskSize(path + e.Name, e), logical = e.Logical;
                 if ((e.Attributes & Native.ATTR_CLOUD_ONLY) != 0) Interlocked.Increment(ref CloudFiles);
                 if (!FirstSighting(e.FileId))
                 {
@@ -790,6 +822,25 @@ namespace DiskUsage
             SelectedIndices.Clear();
             VirtualListSize = count;
             Invalidate();
+        }
+
+        /// <summary>Замінює дані віртуального списку без розсинхрону: спершу скидає виділення й розмір (поки старі рядки
+        /// ще на місці — сповіщення про виділення читають саме їх), потім підставляє нові рядки і лише тоді задає розмір.</summary>
+        public void ReplaceRows(Action assignRows, int count)
+        {
+            SelectedIndices.Clear();
+            VirtualListSize = 0;
+            assignRows();
+            VirtualListSize = count;
+            Invalidate();
+        }
+
+        /// <summary>Порожній рядок на випадок, коли список просить індекс поза даними (не має траплятися, але не падаємо).</summary>
+        public ListViewItem BlankItem()
+        {
+            var it = new ListViewItem("");
+            for (int i = 1; i < Columns.Count; i++) it.SubItems.Add("");
+            return it;
         }
     }
 
@@ -1853,7 +1904,9 @@ namespace DiskUsage
 
     // ───────────────────────────── Головне вікно ─────────────────────────────
 
-    sealed class MainForm : Form
+    /// <summary>Головне вікно. Вкладки й дії модулів v1.3 (дублікати, знімки, очищення, стиснення, стан дисків, експорт)
+    /// — у файлах Features\MainForm.*.cs.</summary>
+    sealed partial class MainForm : Form
     {
         const int TopFilesLimit = 5000;
         const int ShellMaxPath = 259;
@@ -1871,14 +1924,14 @@ namespace DiskUsage
         ToolStripButton btnFolder, btnStop, btnRescan, btnUp, btnAdmin;
         Label pathLabel;
         TabControl tabs;
-        TabPage tabDrives, tabFolders, tabFiles, tabExt;
+        TabPage tabDrives, tabFolders, tabFiles, tabExt, tabDups, tabChanges, tabCleanup;
         BufferedListView drivesList, folderList, filesList, extList;
         SplitContainer split;
         Treemap treemap;
         ToolStripStatusLabel statusLabel;
         ToolStripProgressBar progress;
         ContextMenuStrip ctx;
-        ToolStripMenuItem miOpen, miExplorer, miCopy, miDelete, miMove, miGo, miFragAnalyze, miDefrag;
+        ToolStripMenuItem miOpen, miExplorer, miCopy, miDelete, miMove, miGo, miFragAnalyze, miDefrag, miCompress;
         ComboBox treemapMode;
         ColorLegend legend;
         // Фільтри вкладки «Найбільші файли»
@@ -1890,7 +1943,7 @@ namespace DiskUsage
         static readonly int[] AgeChoiceMonths = { 0, 6, 12, 36 };
         bool loadingGroup;
         ContextMenuStrip drivesCtx;
-        ToolStripMenuItem miDriveScan, miDriveAnalyze, miDriveOptimize;
+        ToolStripMenuItem miDriveScan, miDriveAnalyze, miDriveOptimize, miDriveHealth;
         readonly Dictionary<string, MediaInfo> driveMedia = new Dictionary<string, MediaInfo>(StringComparer.OrdinalIgnoreCase);
         // Кількість фрагментів рахується ліниво — лише для рядків, які видно, і лише на локальних томах
         readonly Dictionary<Node, int?> fragCache = new Dictionary<Node, int?>();
@@ -1906,6 +1959,8 @@ namespace DiskUsage
         Node[] curItems = Node.None;
         Node[] allTopFiles = Node.None;   // найбільші файли останнього скану (без видалених і переміщених)
         Node[] topFiles = Node.None;      // те, що показано: allTopFiles після фільтрів, відсортоване
+        List<ExtRow> extRows = new List<ExtRow>();   // статистика розширень останнього скану (для експорту)
+        DateTime scanTime = DateTime.MinValue;       // коли завершилося останнє сканування
         readonly SortState folderSort = new SortState(ColSize, false);
         readonly SortState filesSort = new SortState(FColSize, false);
         long driveUsed = -1;      // зайнято на диску кореня сканування (якщо скануємо цілий диск)
@@ -1933,7 +1988,7 @@ namespace DiskUsage
 
             Load += (s, e) => { split.SplitterDistance = (int)(split.Width * 0.58); };   // щоб усі колонки списку були видні
             Shown += (s, e) => { if (!string.IsNullOrEmpty(this.startPath)) StartScan(this.startPath); };
-            FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; };
+            FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; CancelBackgroundTools(); };
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -2038,7 +2093,8 @@ namespace DiskUsage
             btnAdmin.ToolTipText = "Без прав адміністратора частина системних папок недоступна і не буде врахована";
             btnAdmin.Click += (s, e) => RestartAsAdmin();
             btnAdmin.Visible = !IsAdmin();
-            ts.Items.AddRange(new ToolStripItem[] { btnDrive, btnFolder, btnRescan, btnStop, new ToolStripSeparator(), btnUp, btnAdmin });
+            ts.Items.AddRange(new ToolStripItem[] { btnDrive, btnFolder, btnRescan, btnStop, new ToolStripSeparator(), btnUp,
+                                                    new ToolStripSeparator(), BuildExportButton(), btnAdmin });
 
             pathLabel = new Label
             {
@@ -2065,8 +2121,9 @@ namespace DiskUsage
             miFragAnalyze = new ToolStripMenuItem("Аналіз фрагментації", null, (s, e) => AnalyzeFragmentation(ctxNode));
             miDefrag = new ToolStripMenuItem("Дефрагментувати…", null, (s, e) => DefragNode(ctxNode));
             miMove = new ToolStripMenuItem("Перемістити на інший диск…", null, (s, e) => MoveNode(ctxNode));
+            miCompress = new ToolStripMenuItem("Стиснути (NTFS)…", null, (s, e) => CompressNode(ctxNode));
             ctx.Items.AddRange(new ToolStripItem[] { miGo, miOpen, miExplorer, miCopy, new ToolStripSeparator(),
-                                                     miFragAnalyze, miDefrag, new ToolStripSeparator(), miMove, miDelete });
+                                                     miFragAnalyze, miDefrag, miCompress, new ToolStripSeparator(), miMove, miDelete });
             ctx.Opening += OnCtxOpening;
 
             // Вкладки
@@ -2075,12 +2132,23 @@ namespace DiskUsage
             tabFolders = new TabPage("Папки і карта");
             tabFiles = new TabPage("Найбільші файли");
             tabExt = new TabPage("Типи файлів");
-            tabs.TabPages.AddRange(new[] { tabDrives, tabFolders, tabFiles, tabExt });
+            tabDups = new TabPage("Дублікати");
+            tabChanges = new TabPage("Зміни");
+            tabCleanup = new TabPage("Очищення");
+            tabs.TabPages.AddRange(new[] { tabDrives, tabFolders, tabFiles, tabExt, tabDups, tabChanges, tabCleanup });
+            tabs.SelectedIndexChanged += (s, e) =>
+            {
+                if (tabs.SelectedTab == tabCleanup) EnsureCleanupDiscovered();
+                else if (tabs.SelectedTab == tabChanges) RefreshSnapshotList();
+            };
 
             BuildDrivesTab();
             BuildFoldersTab();
             BuildFilesTab();
             BuildExtTab();
+            BuildDupsTab();
+            BuildChangesTab();
+            BuildCleanupTab();
 
             Controls.Add(tabs);
             Controls.Add(pathLabel);
@@ -2091,27 +2159,32 @@ namespace DiskUsage
         void BuildDrivesTab()
         {
             drivesList = new BufferedListView { SmallImageList = icons };
-            drivesList.Columns.Add("Диск", Dpi(110));
-            drivesList.Columns.Add("Мітка", Dpi(160));
-            drivesList.Columns.Add("Тип / ФС", Dpi(130));
-            drivesList.Columns.Add("Носій", Dpi(110));
-            drivesList.Columns.Add("Обсяг", Dpi(90), HorizontalAlignment.Right);
-            drivesList.Columns.Add("Зайнято", Dpi(90), HorizontalAlignment.Right);
-            drivesList.Columns.Add("Вільно", Dpi(90), HorizontalAlignment.Right);
-            var fillColumn = drivesList.Columns.Add("Заповнення", Dpi(260));
+            drivesList.Columns.Add("Диск", Dpi(90));
+            drivesList.Columns.Add("Мітка", Dpi(130));
+            drivesList.Columns.Add("Тип / ФС", Dpi(120));
+            drivesList.Columns.Add("Носій", Dpi(100));
+            drivesList.Columns.Add("Обсяг", Dpi(80), HorizontalAlignment.Right);
+            drivesList.Columns.Add("Зайнято", Dpi(80), HorizontalAlignment.Right);
+            drivesList.Columns.Add("Вільно", Dpi(80), HorizontalAlignment.Right);
+            var fillColumn = drivesList.Columns.Add("Заповнення", Dpi(180));
             SetupShareBar(drivesList, fillColumn.Index, it =>
             {
                 var d = it.Tag as DriveInfo;
                 if (d == null) return 0;
                 try { return d.TotalSize > 0 ? (double)Drives.Used(d) / d.TotalSize : 0; } catch { return 0; }
             }, f => f >= 0.9 ? Color.FromArgb(218, 59, 1) : f >= 0.75 ? Color.FromArgb(234, 157, 0) : Color.FromArgb(38, 120, 220));
+            drivesList.Columns.Add("Стан", Dpi(110));
+            drivesList.Columns.Add("Темп.", Dpi(55), HorizontalAlignment.Right);
+            drivesList.Columns.Add("Знос", Dpi(55), HorizontalAlignment.Right);
             drivesList.Columns.Add("Модель", Dpi(220));
+            SetupHealthColumn();
 
             drivesCtx = new ContextMenuStrip();
             miDriveScan = new ToolStripMenuItem("Сканувати", null, (s, e) => ScanSelectedDrive());
             miDriveAnalyze = new ToolStripMenuItem("Аналіз фрагментації (Windows)…", null, (s, e) => RunWindowsOptimizer(SelectedDriveRoot(), true));
             miDriveOptimize = new ToolStripMenuItem("Оптимізувати диск…", null, (s, e) => RunWindowsOptimizer(SelectedDriveRoot(), false));
-            drivesCtx.Items.AddRange(new ToolStripItem[] { miDriveScan, new ToolStripSeparator(), miDriveAnalyze, miDriveOptimize });
+            miDriveHealth = new ToolStripMenuItem("Стан диска…", null, (s, e) => ShowDriveHealth(SelectedDriveRoot()));
+            drivesCtx.Items.AddRange(new ToolStripItem[] { miDriveScan, miDriveHealth, new ToolStripSeparator(), miDriveAnalyze, miDriveOptimize });
             drivesCtx.Opening += (s, e) =>
             {
                 string root = SelectedDriveRoot();
@@ -2120,16 +2193,17 @@ namespace DiskUsage
                 driveMedia.TryGetValue(root, out media);
                 miDriveAnalyze.Enabled = miDriveOptimize.Enabled = media != null && media.IsPhysical;
                 miDriveOptimize.Text = media != null && media.IsSolidState ? "Оптимізувати диск (TRIM для SSD)…" : "Оптимізувати диск (дефрагментація)…";
+                miDriveHealth.Enabled = HealthQueryable(drivesList.SelectedItems[0].Tag as DriveInfo);
             };
             drivesList.ContextMenuStrip = drivesCtx;
             drivesList.DoubleClick += (s, e) => ScanSelectedDrive();
             drivesList.KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Enter) ScanSelectedDrive();
-                else if (e.KeyCode == Keys.F5) LoadDrives();
+                else if (e.KeyCode == Keys.F5) { ClearHealthCache(); LoadDrives(); }
             };
             tabDrives.Controls.Add(drivesList);
-            tabDrives.Controls.Add(MakeHint("Подвійний клік по диску — почати сканування.  Правий клік — аналіз фрагментації й оптимізація.  F5 — оновити список."));
+            tabDrives.Controls.Add(MakeHint("Подвійний клік по диску — почати сканування.  Правий клік — стан диска (SMART), аналіз фрагментації й оптимізація.  F5 — оновити список."));
         }
 
         void BuildFoldersTab()
@@ -2142,7 +2216,7 @@ namespace DiskUsage
             folderList.Columns.Add("Файлів", Dpi(80), HorizontalAlignment.Right);
             folderList.Columns.Add("Папок", Dpi(65), HorizontalAlignment.Right);
             folderList.Columns.Add("Фрагментів", Dpi(80), HorizontalAlignment.Right);
-            folderList.RetrieveVirtualItem += (s, e) => e.Item = MakeFolderItem(curItems[e.ItemIndex]);
+            folderList.RetrieveVirtualItem += (s, e) => e.Item = e.ItemIndex < curItems.Length ? MakeFolderItem(curItems[e.ItemIndex]) : folderList.BlankItem();
             SetupShareBar(folderList, ColShare, it =>
             {
                 var n = it.Tag as Node;
@@ -2214,6 +2288,7 @@ namespace DiskUsage
             filesList.Columns.Add("Розташування", Dpi(600));
             filesList.RetrieveVirtualItem += (s, e) =>
             {
+                if (e.ItemIndex >= topFiles.Length) { e.Item = filesList.BlankItem(); return; }
                 var n = topFiles[e.ItemIndex];
                 var it = new ListViewItem(n.Name, IconFor(n)) { Tag = n };
                 it.SubItems.Add(Display.Size(n.Size));
@@ -2349,10 +2424,10 @@ namespace DiskUsage
                 list.Add(n);
             }
             var selected = SelectedNode(filesList, topFiles);
-            topFiles = list.ToArray();
-            if (filesSort.Column == FColFrags) PrefetchFragments(topFiles);
-            filesSort.Apply(topFiles, FilesComparer);
-            filesList.ResetVirtual(topFiles.Length);
+            var shown = list.ToArray();
+            if (filesSort.Column == FColFrags) PrefetchFragments(shown);
+            filesSort.Apply(shown, FilesComparer);
+            filesList.ReplaceRows(() => topFiles = shown, shown.Length);
             int idx = selected != null ? Array.IndexOf(topFiles, selected) : -1;
             if (idx >= 0) { filesList.SelectedIndices.Add(idx); filesList.EnsureVisible(idx); }
 
@@ -2716,6 +2791,7 @@ namespace DiskUsage
                     it.SubItems.Add(Display.Size(Drives.Used(d)));
                     it.SubItems.Add(Display.Size(d.TotalFreeSpace));
                     it.SubItems.Add("");
+                    it.SubItems.Add(""); it.SubItems.Add(""); it.SubItems.Add("");   // стан, температура, знос — заповнюються асинхронно
                     it.SubItems.Add(media.Model);
                     drivesList.Items.Add(it);
                 }
@@ -2723,6 +2799,7 @@ namespace DiskUsage
             }
             drivesList.EndUpdate();
             FillDriveMenu();
+            FillHealthColumns();
         }
 
         void FillDriveMenu()
@@ -2784,11 +2861,23 @@ namespace DiskUsage
             var t = new Thread(() =>
             {
                 Node root = null; Exception err = null;
-                try { root = sc.Scan(path); } catch (Exception ex) { err = ex; }
+                try { root = ScanTree(sc, path); } catch (Exception ex) { err = ex; }
                 try { BeginInvoke((MethodInvoker)delegate { ScanDone(sc, root, err); }); } catch { }
             });
             t.IsBackground = true;
             t.Start();
+        }
+
+        /// <summary>Будує дерево для path; виконується у фоновому потоці сканування.
+        /// Єдине місце вибору способу сканування: сюди підключається швидке читання MFT.</summary>
+        static Node ScanTree(Scanner sc, string path)
+        {
+            // TODO(MFT): швидке сканування цілого тому NTFS через MFT (MftScanner, окремий файл).
+            //   string reason;
+            //   if (MftScanner.CanUse(path, out reason))
+            //       return MftScanner.Scan(path, sc, () => sc.Cancel, s => sc.Current = s);
+            //   // інакше (не NTFS, не корінь тому, немає прав) — звичайний обхід нижче; reason можна показати в рядку стану
+            return sc.Scan(path);
         }
 
         void SetScanningUi(bool on)
@@ -2796,7 +2885,10 @@ namespace DiskUsage
             btnDrive.Enabled = btnFolder.Enabled = !on;
             btnRescan.Enabled = !on && rootNode != null;
             btnStop.Enabled = on;
-            progress.Visible = on;
+            progress.Visible = on || dupRunning;
+            if (on) progress.Style = ProgressBarStyle.Marquee;
+            UpdateExportEnabled();
+            UpdateDupsUi();
         }
 
         void UpdateProgress()
@@ -2823,7 +2915,9 @@ namespace DiskUsage
                 return;
             }
 
+            Node previousRoot = rootNode;
             rootNode = root;
+            scanTime = DateTime.Now;
             recycledBytes = 0;
             // Фрагменти рахуємо лише на локальних томах: на мережевих це повільно і зазвичай недоступно
             // і лише на NTFS: віртуальні томи (Google Drive тощо) видаються за локальні, але розміщення файлів не мають
@@ -2860,6 +2954,8 @@ namespace DiskUsage
             if (sc.CloudFiles > 0) parts.Add("хмарних файлів: " + Display.Num(sc.CloudFiles));
             statusLabel.Text = string.Join("   •   ", parts);
             LoadDrives();
+            UpdateExportEnabled();
+            OnScanCompleted(previousRoot, !sc.Cancel);
         }
 
         void RefreshDriveUsed()
@@ -2875,6 +2971,7 @@ namespace DiskUsage
             long total = rows.Sum(r => r.Size);
             foreach (var r in rows) r.Share = total > 0 ? (double)r.Size / total : 0;
             rows.Sort((a, b) => b.Size.CompareTo(a.Size));
+            extRows = rows;
             extList.BeginUpdate();
             extList.Items.Clear();
             foreach (var r in rows.Take(1000))
@@ -2895,11 +2992,11 @@ namespace DiskUsage
         {
             if (n == null) return;
             current = n;
-            curItems = (n.Children ?? Node.None).ToArray();
-            folderSort.Apply(curItems, FolderComparer);
+            var items = (n.Children ?? Node.None).ToArray();
+            folderSort.Apply(items, FolderComparer);
 
             suppressSelect = true;
-            folderList.ResetVirtual(curItems.Length);
+            folderList.ReplaceRows(() => curItems = items, items.Length);
             suppressSelect = false;
 
             treemap.Root = n;
@@ -2985,10 +3082,13 @@ namespace DiskUsage
                 try { err = Native.ReadDirectory(dir.EndsWith("\\") ? dir : dir + "\\", entries); }
                 catch (Exception) { err = -1; }
                 var files = new List<Node>();
+                string prefix = dir.EndsWith("\\") ? dir : dir + "\\";
                 foreach (var e in entries)
                 {
-                    if ((e.Attributes & Native.ATTR_DIRECTORY) != 0 || e.Allocated >= Scanner.BigFileThreshold) continue;
-                    files.Add(new Node { Name = e.Name, Parent = g, Kind = NodeKind.File, Size = e.Allocated, Logical = e.Logical, Files = 1,
+                    if ((e.Attributes & Native.ATTR_DIRECTORY) != 0) continue;
+                    long size = Native.OnDiskSize(prefix + e.Name, e);
+                    if (size >= Scanner.BigFileThreshold) continue;
+                    files.Add(new Node { Name = e.Name, Parent = g, Kind = NodeKind.File, Size = size, Logical = e.Logical, Files = 1,
                                          Modified = Scanner.FileTimeToLocal(e.LastWrite) });
                 }
                 files.Sort(Node.BySizeDesc);
@@ -3058,6 +3158,8 @@ namespace DiskUsage
             miMove.Enabled = miDelete.Enabled;
             miFragAnalyze.Enabled = !ctxNode.IsGroup && !scanning;
             miDefrag.Enabled = !ctxNode.IsGroup && !scanning;
+            miCompress.Visible = ctxNode.IsDir;
+            miCompress.Enabled = !scanning;
         }
 
         /// <summary>Провідник і кошик не працюють зі шляхами довше MAX_PATH — попереджаємо замість тихої помилки.</summary>
@@ -3105,36 +3207,112 @@ namespace DiskUsage
                                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
 
+            var r = Recycle(path, recyclable);
+            if (!r.Gone)
+            {
+                if (r.Aborted) { statusLabel.Text = "Видалення скасовано: " + path; return; }
+                MessageBox.Show(this, "Не вдалося видалити повністю: " + r.Failure + "\n" + path +
+                                      "\n\nЯкщо частину вмісту видалено, натисніть «Пересканувати», щоб оновити цифри.",
+                                Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            long size = n.Size;
+            RemoveFromTree(n);
+            if (r.InRecycleBin) recycledBytes += size;
+            statusLabel.Text = r.Outcome + path + " (" + Display.Size(size) + ")";
+        }
+
+        /// <summary>Чим закінчилося видалення в кошик одного об'єкта.</summary>
+        sealed class RecycleOutcome
+        {
+            public bool Gone, Aborted, InRecycleBin, Verified;
+            public int Rc;
+
+            /// <summary>Чому об'єкт лишився на місці (коли Gone == false і не Aborted).</summary>
+            public string Failure
+            {
+                get { return Rc == 0 ? "Windows повідомила про успіх, але об'єкт лишився на місці" : Native.DescribeShellError(Rc); }
+            }
+
+            /// <summary>Початок рядка стану для зниклого об'єкта: що з ним сталося насправді.</summary>
+            public string Outcome
+            {
+                get
+                {
+                    return InRecycleBin ? (Verified ? "У кошик: " : "Ймовірно, у кошик (не вдалося перевірити): ")
+                                        : "Видалено назавжди: ";
+                }
+            }
+        }
+
+        /// <summary>Видаляє файл або папку в кошик (без власного запитання — питати має той, хто викликає)
+        /// і з'ясовує, чи об'єкт справді зник і чи потрапив у кошик.</summary>
+        RecycleOutcome Recycle(string path, bool recyclable)
+        {
             // Кошик питаємо за батьківською папкою: вона існує і до, і після видалення, а том за нею
             // визначається правильно навіть для диска, змонтованого в папку
             string parentDir = Path.GetDirectoryName(path) ?? path;
             long? binBefore = recyclable ? Native.RecycleBinItemCount(parentDir) : null;
             bool aborted;
             int rc = Native.MoveToRecycleBin(Handle, path, out aborted);
-            bool stillExists = File.Exists(path) || Directory.Exists(path);
-            if (stillExists)
-            {
-                if (aborted) { statusLabel.Text = "Видалення скасовано: " + path; return; }
-                string reason = rc == 0 ? "Windows повідомила про успіх, але об'єкт лишився на місці" : Native.DescribeShellError(rc);
-                MessageBox.Show(this, "Не вдалося видалити повністю: " + reason + "\n" + path +
-                                      "\n\nЯкщо частину вмісту видалено, натисніть «Пересканувати», щоб оновити цифри.",
-                                Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
+            var r = new RecycleOutcome { Aborted = aborted, Rc = rc, Gone = !(File.Exists(path) || Directory.Exists(path)) };
+            if (!r.Gone) return r;
 
             // Чи справді об'єкт у кошику, видно з кількості об'єктів у кошику диска. Оболонка могла видалити
             // назавжди (кошик вимкнено, об'єкт завеликий) — тоді його місце звільнилось і в кошик не рахуємо.
             // Якщо кошик запитати не вдалося, лишається припущення за типом диска — і рядок стану про це каже.
             long? binAfter = binBefore.HasValue ? Native.RecycleBinItemCount(parentDir) : null;
-            bool verified = binBefore.HasValue && binAfter.HasValue;
-            bool inRecycleBin = verified ? binAfter.Value > binBefore.Value : recyclable;
+            r.Verified = binBefore.HasValue && binAfter.HasValue;
+            r.InRecycleBin = r.Verified ? binAfter.Value > binBefore.Value : recyclable;
+            return r;
+        }
 
-            long size = n.Size;
-            RemoveFromTree(n);
-            if (inRecycleBin) recycledBytes += size;
-            string outcome = inRecycleBin ? (verified ? "У кошик: " : "Ймовірно, у кошик (не вдалося перевірити): ")
-                                          : "Видалено назавжди: ";
-            statusLabel.Text = outcome + path + " (" + Display.Size(size) + ")";
+        /// <summary>Вузол дерева останнього скану за повним шляхом (папка, файл від 1 МБ або файл
+        /// з уже розгорнутої групи дрібних файлів); null — у дереві такого вузла немає.</summary>
+        Node FindNode(string path)
+        {
+            if (rootNode == null || string.IsNullOrEmpty(path)) return null;
+            string root = rootNode.Name.TrimEnd('\\'), p = path.TrimEnd('\\');
+            if (string.Equals(p, root, StringComparison.OrdinalIgnoreCase)) return rootNode;
+            if (!p.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) return null;
+            Node n = rootNode;
+            foreach (string part in p.Substring(root.Length + 1).Split('\\'))
+            {
+                Node next = null;
+                foreach (var c in n.Children ?? Node.None)
+                    if (!c.IsGroup && string.Equals(c.Name, part, StringComparison.OrdinalIgnoreCase)) { next = c; break; }
+                if (next == null)
+                    foreach (var g in n.Children ?? Node.None)
+                    {
+                        if (!g.IsGroup || g.Children == null) continue;
+                        foreach (var f in g.Children)
+                            if (string.Equals(f.Name, part, StringComparison.OrdinalIgnoreCase)) { next = f; break; }
+                        if (next != null) break;
+                    }
+                if (next == null) return null;
+                n = next;
+            }
+            return n;
+        }
+
+        /// <summary>Незалежна копія дерева (з Parent) — щоб фонові потоки (знімок, експорт, порівняння) читали
+        /// незмінні дані, поки користувач видаляє чи переносить щось у живому дереві. Робиться на потоці інтерфейсу;
+        /// без звернень до диска, лише пам'ять.</summary>
+        static Node CloneTree(Node n, Node parent)
+        {
+            var c = new Node
+            {
+                Name = n.Name, Parent = parent, Kind = n.Kind, Error = n.Error, Incomplete = n.Incomplete, UnreadDirs = n.UnreadDirs,
+                Size = n.Size, Logical = n.Logical, Files = n.Files, Dirs = n.Dirs, Modified = n.Modified
+            };
+            if (n.Children != null)
+            {
+                var kids = new Node[n.Children.Length];
+                for (int i = 0; i < kids.Length; i++) kids[i] = CloneTree(n.Children[i], c);
+                c.Children = kids;
+            }
+            return c;
         }
 
         /// <summary>Вилучає з дерева і списків вузол, якого вже немає на диску (видалено або переміщено), і оновлює вигляд.

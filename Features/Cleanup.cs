@@ -700,17 +700,10 @@ namespace DiskUsage
 
         // ───────────── Вимірювання розміру на диску ─────────────
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern uint GetCompressedFileSizeW(string path, out uint high);
-
-        /// <summary>Розмір файлу на диску. Для файлів, стиснених через WOF (XPRESS/LZX, CompactOS), каталог
-        /// повертає Allocated = 0, тож справжній розмір питаємо окремо; решта — це Allocated із каталогу.</summary>
+        /// <summary>Розмір файлу на диску з урахуванням стиснення WOF (XPRESS/LZX, CompactOS): див. Native.OnDiskSize.</summary>
         internal static long OnDisk(string fullPath, DirEntry e)
         {
-            if (e.Allocated != 0 || e.Logical <= 1024) return e.Allocated;
-            uint high; uint low = GetCompressedFileSizeW(Native.LongPath(fullPath), out high);
-            if (low == 0xFFFFFFFF && Marshal.GetLastWin32Error() != 0) return e.Allocated;
-            return ((long)high << 32) | low;
+            return Native.OnDiskSize(fullPath, e);
         }
 
         /// <summary>Сума розміру на диску (Allocated) усіх файлів папки, без reparse point.</summary>
