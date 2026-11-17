@@ -317,6 +317,17 @@ namespace DiskUsage
         public long[] Allocated;      // місце на диску неіменованого $DATA (як AllocationSize у переліку папки)
         public long[] Logical;
         public byte[] DataFlags;
+        long[] WofAllocated;          // місце потоку WofCompressedData (лише на час завантаження)
+
+        static readonly string WofStreamName = "WofCompressedData";
+
+        static bool IsWofStreamName(byte[] b, int pos, int len)
+        {
+            if (len != WofStreamName.Length) return false;
+            for (int i = 0; i < len; i++)
+                if ((char)(b[pos + 2 * i] | (b[pos + 2 * i + 1] << 8)) != WofStreamName[i]) return false;
+            return true;
+        }
 
         // Імена: по одному на кожне жорстке посилання (DOS-імена 8.3 пропущено)
         public int NameCount;
@@ -442,7 +453,13 @@ namespace DiskUsage
                 v.ResolvePendingReparse(rd);
             }
             for (int i = 0; i < v.RecordCount; i++)
+            {
                 if ((v.DataFlags[i] & DfHasEa) != 0) v.Attributes[i] &= ~SiAttrHasEa;
+                // WOF: неіменований $DATA розріджений і майже нічого не займає, а місце на диску — це потік
+                // WofCompressedData (саме його розмір повертає GetCompressedFileSizeW, яким користується Scanner)
+                if (v.ReparseTag[i] == Native.TAG_WOF && v.WofAllocated[i] > 0) v.Allocated[i] = v.WofAllocated[i];
+            }
+            v.WofAllocated = null;
             LastTimings = string.Format("MFT: записів {0:#,0}, імен {1:#,0}; усього {2:0.00} с, читання {3:0.00} с і розбір {4:0.00} с (сума {5} потоків)",
                 v.RecordCount, v.NameCount, total.Elapsed.TotalSeconds,
                 TimeSpan.FromTicks(v.readTicks).TotalSeconds, TimeSpan.FromTicks(v.parseTicks).TotalSeconds, readers);
@@ -454,6 +471,7 @@ namespace DiskUsage
             RecordCount = n;
             RecFlags = new byte[n]; Sequence = new ushort[n]; Attributes = new uint[n]; ReparseTag = new uint[n];
             Modified = new long[n]; Allocated = new long[n]; Logical = new long[n]; DataFlags = new byte[n];
+            WofAllocated = new long[n];
             int cap = Math.Max(1024, n);
             NameRecord = new int[cap]; NameParent = new int[cap]; NameOffset = new int[cap];
             NameParentSeq = new ushort[cap]; NameLength = new byte[cap];
@@ -710,7 +728,17 @@ namespace DiskUsage
                 }
                 else if (type == AttrData)
                 {
-                    if (attrNameLen != 0) df |= DfNamedData;
+                    if (attrNameLen != 0)
+                    {
+                        df |= DfNamedData;
+                        // Файл, стиснений через WOF: дані — в іменованому потоці WofCompressedData
+                        if (IsWofStreamName(b, p + U16(b, p + 0x0A), attrNameLen))
+                        {
+                            // Навіть резидентний потік GetCompressedFileSizeW показує як цілий кластер
+                            if (!nonRes) WofAllocated[target] = RoundUp(Math.Max(1, U32(b, p + 0x10)), ClusterSize);
+                            else if (I64(b, p + 0x10) == 0) WofAllocated[target] = I64(b, p + 0x28);
+                        }
+                    }
                     else if (!nonRes)
                     {
                         long vlen = U32(b, p + 0x10);
