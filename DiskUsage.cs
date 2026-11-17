@@ -430,7 +430,7 @@ namespace DiskUsage
             { 0x79, "шлях задовгий" },
             { 0x7A, "забагато призначень" },
             { 0x7C, "неправильний шлях або файл не знайдено" },
-            { 0x7D, "джерело і призначення в одному дереві" },
+            { 0x7D, "джерело і призначення мають ту саму батьківську папку" },
             { 0x7E, "призначення — файл, а не папка" },
             { 0x80, "призначення — папка, а не файл" },
             { 0x81, "ім'я задовге" },
@@ -441,15 +441,15 @@ namespace DiskUsage
             { 0x86, "джерело — CD-ROM" },
             { 0x87, "джерело — DVD" },
             { 0x88, "джерело — записуваний CD" },
-            { 0xB7, "максимальна кількість спроб" },
+            { 0xB7, "під час операції перевищено MAX_PATH (шлях задовгий)" },
             { 0x402, "невідома помилка шляху" },
         };
 
-        /// <summary>Пояснює код SHFileOperation людською мовою: спершу як DE_*, інакше як код Win32.</summary>
+        /// <summary>Пояснює ненульовий код SHFileOperation людською мовою: спершу як DE_*, інакше як код Win32.</summary>
         public static string DescribeShellError(int rc)
         {
-            if (rc == 0) return "оболонка повідомила про успіх, але об'єкт лишився на місці";
             string hex = " (0x" + rc.ToString("X") + ")";
+            if (rc == DE_ERRORONDEST) return "невідома помилка на стороні призначення" + hex;
             int code = rc & ~DE_ERRORONDEST;
             string text;
             if (ShellErrors.TryGetValue(code, out text))
@@ -457,28 +457,51 @@ namespace DiskUsage
             return new Win32Exception(rc).Message + hex;
         }
 
-        // ── Кошик ──
+        // ── Томи і кошик ──
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetVolumePathNameW(string fileName, System.Text.StringBuilder volumePath, int length);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern uint GetDriveTypeW(string rootPath);
+
+        const uint DRIVE_FIXED = 3;
+
+        /// <summary>Корінь тому, на якому лежить path («C:\», або «C:\Mount\», якщо там змонтовано інший том); null — невідомо.</summary>
+        public static string VolumeRoot(string path)
+        {
+            var sb = new System.Text.StringBuilder(1024);
+            return GetVolumePathNameW(path, sb, sb.Capacity) ? sb.ToString() : null;
+        }
+
+        /// <summary>Чи лежить path на локальному нерухомому томі (лише там є кошик).</summary>
+        public static bool IsOnFixedVolume(string path)
+        {
+            string root = VolumeRoot(path);
+            return root != null && GetDriveTypeW(root) == DRIVE_FIXED;
+        }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHQueryRecycleBinW")]
         static extern int SHQueryRecycleBin(string rootPath, IntPtr info);
 
-        /// <summary>Скільки об'єктів у кошику диска, на якому лежить path; -1 — невідомо.</summary>
-        public static long RecycleBinItemCount(string path)
+        /// <summary>Скільки об'єктів у кошику тому, на якому лежить path; null — не вдалося дізнатися.</summary>
+        public static long? RecycleBinItemCount(string path)
         {
-            // SHQUERYRBINFO { DWORD cbSize; __int64 i64Size; __int64 i64NumItems; } — на x86 упакована по 1 байту,
-            // на x64 по 8, тому читаємо поля за зміщенням вручну, а не через дві версії структури.
-            int first = IntPtr.Size == 8 ? 8 : 4;
-            int size = first + 16;
-            IntPtr buf = Marshal.AllocHGlobal(size);
+            // SHQUERYRBINFO { DWORD cbSize; __int64 i64Size; __int64 i64NumItems; } пакується, як і SHFILEOPSTRUCT,
+            // по 1 байту на x86 і по 8 на x64. Нам потрібне одне поле, тож простіше прочитати його за зміщенням.
+            int sizeOffset = IntPtr.Size == 8 ? 8 : 4;
+            int numItemsOffset = sizeOffset + 8;
+            int structSize = numItemsOffset + 8;
+            string root = VolumeRoot(path);
+            if (root == null) return null;
+            IntPtr buf = Marshal.AllocHGlobal(structSize);
             try
             {
-                for (int i = 0; i < size; i++) Marshal.WriteByte(buf, i, 0);
-                Marshal.WriteInt32(buf, 0, size);
-                string root = Path.GetPathRoot(path);
-                if (string.IsNullOrEmpty(root) || SHQueryRecycleBin(root, buf) != 0) return -1;
-                return Marshal.ReadInt64(buf, first + 8);
+                for (int i = 0; i < structSize; i++) Marshal.WriteByte(buf, i, 0);
+                Marshal.WriteInt32(buf, 0, structSize);
+                if (SHQueryRecycleBin(root, buf) != 0) return null;
+                return Marshal.ReadInt64(buf, numItemsOffset);
             }
-            catch { return -1; }
             finally { Marshal.FreeHGlobal(buf); }
         }
 
@@ -980,12 +1003,12 @@ namespace DiskUsage
             }
         }
 
-        /// <summary>Кошик є лише на локальних нерухомих дисках; на мережевих і знімних видалення безповоротне.</summary>
+        /// <summary>Кошик є лише на локальних нерухомих томах; на мережевих і знімних видалення безповоротне.
+        /// Том визначається за самим шляхом, тож диск, змонтований у папку, теж розпізнається правильно.</summary>
         public static bool HasRecycleBin(string path)
         {
             if (path.StartsWith(@"\\")) return false;
-            try { return new DriveInfo(Path.GetPathRoot(path)).DriveType == DriveType.Fixed; }
-            catch { return false; }
+            return Native.IsOnFixedVolume(path);
         }
     }
 
@@ -1678,7 +1701,8 @@ namespace DiskUsage
         {
             if (path.Length <= ShellMaxPath) return true;
             try { Clipboard.SetText(path); } catch { }
-            MessageBox.Show(this, "Шлях довший за 260 символів — Провідник і кошик Windows з ним не працюють.\n" +
+            MessageBox.Show(this, "Шлях має " + path.Length + " символів, а Провідник і кошик Windows працюють лише зі шляхами до " +
+                                  ShellMaxPath + " символів.\n" +
                                   "Шлях скопійовано в буфер обміну.\n\n" + path, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
             return false;
         }
@@ -1717,14 +1741,18 @@ namespace DiskUsage
                                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
 
-            long binBefore = recyclable ? Native.RecycleBinItemCount(path) : -1;
+            // Кошик питаємо за батьківською папкою: вона існує і до, і після видалення, а том за нею
+            // визначається правильно навіть для диска, змонтованого в папку
+            string parentDir = Path.GetDirectoryName(path) ?? path;
+            long? binBefore = recyclable ? Native.RecycleBinItemCount(parentDir) : null;
             bool aborted;
             int rc = Native.MoveToRecycleBin(Handle, path, out aborted);
             bool stillExists = File.Exists(path) || Directory.Exists(path);
             if (stillExists)
             {
                 if (aborted) { statusLabel.Text = "Видалення скасовано: " + path; return; }
-                MessageBox.Show(this, "Не вдалося видалити повністю: " + Native.DescribeShellError(rc) + "\n" + path +
+                string reason = rc == 0 ? "Windows повідомила про успіх, але об'єкт лишився на місці" : Native.DescribeShellError(rc);
+                MessageBox.Show(this, "Не вдалося видалити повністю: " + reason + "\n" + path +
                                       "\n\nЯкщо частину вмісту видалено, натисніть «Пересканувати», щоб оновити цифри.",
                                 Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
@@ -1732,13 +1760,10 @@ namespace DiskUsage
 
             // Чи справді об'єкт у кошику, видно з кількості об'єктів у кошику диска. Оболонка могла видалити
             // назавжди (кошик вимкнено, об'єкт завеликий) — тоді його місце звільнилось і в кошик не рахуємо.
-            // Якщо кошик запитати не вдалося, лишається припущення за типом диска.
-            bool inRecycleBin = recyclable;
-            if (binBefore >= 0)
-            {
-                long binAfter = Native.RecycleBinItemCount(path);
-                if (binAfter >= 0) inRecycleBin = binAfter > binBefore;
-            }
+            // Якщо кошик запитати не вдалося, лишається припущення за типом диска — і рядок стану про це каже.
+            long? binAfter = binBefore.HasValue ? Native.RecycleBinItemCount(parentDir) : null;
+            bool verified = binBefore.HasValue && binAfter.HasValue;
+            bool inRecycleBin = verified ? binAfter.Value > binBefore.Value : recyclable;
 
             n.Detach();
             RefreshDriveUsed();
@@ -1746,7 +1771,9 @@ namespace DiskUsage
             topFiles = topFiles.Where(f => !f.IsUnder(n)).ToArray();
             filesList.ResetVirtual(topFiles.Length);
             ShowNode(current != null && current.IsUnder(n) ? n.Parent : current);
-            statusLabel.Text = (inRecycleBin ? "У кошик: " : "Видалено назавжди: ") + path + " (" + Display.Size(n.Size) + ")";
+            string outcome = inRecycleBin ? (verified ? "У кошик: " : "Ймовірно, у кошик (не вдалося перевірити): ")
+                                          : "Видалено назавжди: ";
+            statusLabel.Text = outcome + path + " (" + Display.Size(n.Size) + ")";
         }
 
         static bool IsAdmin()
