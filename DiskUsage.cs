@@ -55,6 +55,7 @@ namespace DiskUsage
 
     sealed class Node
     {
+        /// <summary>Не код Win32: папку не читали, бо перевищено MaxDepth.</summary>
         public const int ErrTooDeep = -1;
         public static readonly Node[] None = new Node[0];
 
@@ -93,7 +94,7 @@ namespace DiskUsage
         {
             get
             {
-                if (Error == 5) return "немає доступу";
+                if (Error == Native.ERROR_ACCESS_DENIED) return "немає доступу";
                 if (Error == ErrTooDeep) return "надто глибока вкладеність";
                 if (Error != 0) return "помилка читання, код " + Error;
                 if (Incomplete) return "не доскановано";
@@ -101,6 +102,9 @@ namespace DiskUsage
                 return null;
             }
         }
+
+        /// <summary>Неповнота виникла в самому вузлі (а не лише десь у вкладених папках).</summary>
+        public bool HasOwnProblem { get { return Error != 0 || Incomplete; } }
 
         public bool IsUnder(Node ancestor)
         {
@@ -140,7 +144,16 @@ namespace DiskUsage
         public int Column;
         public bool Ascending;
 
-        public SortState(int column, bool ascending) { Column = column; Ascending = ascending; }
+        readonly int defaultColumn;
+        readonly bool defaultAscending;
+
+        public SortState(int column, bool ascending)
+        {
+            defaultColumn = column; defaultAscending = ascending;
+            Reset();
+        }
+
+        public void Reset() { Column = defaultColumn; Ascending = defaultAscending; }
 
         public void Click(int column, bool ascendingByDefault)
         {
@@ -181,7 +194,9 @@ namespace DiskUsage
         public const uint TAG_MOUNT_POINT = 0xA0000003;
         public const uint TAG_SYMLINK = 0xA000000C;
 
-        const int ERROR_FILE_NOT_FOUND = 2, ERROR_NO_MORE_FILES = 18;
+        public const int ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3, ERROR_ACCESS_DENIED = 5, ERROR_NO_MORE_FILES = 18;
+        // Коди, якими ФС кажуть «цей клас інформації не підтримую»
+        const int ERROR_INVALID_FUNCTION = 1, ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87, ERROR_INVALID_LEVEL = 124;
         static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
 
         // ── Читання папки через GetFileInformationByHandleEx: дає і AllocationSize, і FileId за один прохід ──
@@ -216,7 +231,8 @@ namespace DiskUsage
                             int err = Marshal.GetLastWin32Error();
                             if (err == ERROR_NO_MORE_FILES) return 0;
                             // Файлова система не підтримує цей клас — читаємо по-старому
-                            if (first && (err == 1 || err == 50 || err == 87 || err == 124)) return ReadDirectoryLegacy(dirPath, entries);
+                            if (first && (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED ||
+                                          err == ERROR_INVALID_PARAMETER || err == ERROR_INVALID_LEVEL)) return ReadDirectoryLegacy(dirPath, entries);
                             return err;
                         }
                         first = false;
@@ -363,6 +379,7 @@ namespace DiskUsage
 
         // ── Видалення в кошик ──
 
+        // shellapi.h пакує SHFILEOPSTRUCT по 1 байту на x86 і по 8 на x64, тому дві версії структури
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct SHFILEOPSTRUCT
         {
@@ -376,8 +393,39 @@ namespace DiskUsage
             public string lpszProgressTitle;
         }
 
-        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
+        struct SHFILEOPSTRUCT32
+        {
+            public IntPtr hwnd;
+            public uint wFunc;
+            public string pFrom;
+            public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            public string lpszProgressTitle;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
         static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
+        static extern int SHFileOperation32(ref SHFILEOPSTRUCT32 op);
+
+        /// <summary>SHFileOperation повертає не лише коди Win32, а й власні DE_* (0x71–0x88 тощо) — пояснюємо їх людською мовою.</summary>
+        public static string DescribeShellError(int rc)
+        {
+            switch (rc)
+            {
+                case 0x78: return "немає доступу (0x78)";
+                case 0x7C: return "неправильний шлях або файл не знайдено (0x7C)";
+                case 0x79: return "шлях задовгий (0x79)";
+                case 0x75: return "операцію скасовано (0x75)";
+                case 0x402: return "невідома помилка шляху (0x402)";
+            }
+            if (rc >= 0x71 && rc <= 0x88) return "помилка оболонки 0x" + rc.ToString("X");
+            return new Win32Exception(rc).Message + " (код " + rc + ")";
+        }
 
         const uint FO_DELETE = 3;
         const ushort FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_WANTNUKEWARNING = 0x4000;
@@ -386,15 +434,21 @@ namespace DiskUsage
         /// попередить про безповоротне видалення (FOF_WANTNUKEWARNING).</summary>
         public static int MoveToRecycleBin(IntPtr owner, string path, out bool aborted)
         {
-            var op = new SHFILEOPSTRUCT
+            string from = path + "\0";   // список має закінчуватися двома нулями
+            const ushort flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
+            int rc;
+            if (IntPtr.Size == 8)
             {
-                hwnd = owner,
-                wFunc = FO_DELETE,
-                pFrom = path + "\0",   // список має закінчуватися двома нулями
-                fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING
-            };
-            int rc = SHFileOperation(ref op);
-            aborted = op.fAnyOperationsAborted;
+                var op = new SHFILEOPSTRUCT { hwnd = owner, wFunc = FO_DELETE, pFrom = from, fFlags = flags };
+                rc = SHFileOperation(ref op);
+                aborted = op.fAnyOperationsAborted;
+            }
+            else
+            {
+                var op = new SHFILEOPSTRUCT32 { hwnd = owner, wFunc = FO_DELETE, pFrom = from, fFlags = flags };
+                rc = SHFileOperation32(ref op);
+                aborted = op.fAnyOperationsAborted;
+            }
             return rc;
         }
     }
@@ -415,7 +469,9 @@ namespace DiskUsage
         public readonly List<Node> BigFiles = new List<Node>();
 
         // FileId уже врахованих файлів: жорсткі посилання рахуються один раз
-        readonly HashSet<long>[] seenIds = Enumerable.Range(0, 64).Select(i => new HashSet<long>()).ToArray();
+        // Набір поділено на частини з окремими lock, щоб паралельні потоки не чекали один одного
+        const int SeenIdShards = 64; // степінь двійки: індекс частини = fileId & (SeenIdShards - 1)
+        readonly HashSet<long>[] seenIds = Enumerable.Range(0, SeenIdShards).Select(i => new HashSet<long>()).ToArray();
 
         public static string ExtOf(string name)
         {
@@ -433,8 +489,10 @@ namespace DiskUsage
 
         bool FirstSighting(long fileId)
         {
-            if (fileId == 0) return true; // ФС не дає FileId
-            var set = seenIds[(int)(fileId & 63)];
+            // 0 — ФС не дає FileId; -1 (FILE_INVALID_FILE_ID) — 128-бітний ID ReFS/Dev Drive не вміщується в 64 біти.
+            // В обох випадках дедуплікувати нема за чим, інакше всі файли злилися б в один.
+            if (fileId == 0 || fileId == -1) return true;
+            var set = seenIds[(int)(fileId & (SeenIdShards - 1))];
             lock (set) return set.Add(fileId);
         }
 
@@ -455,7 +513,7 @@ namespace DiskUsage
 
             var entries = new List<DirEntry>();
             int err = Native.ReadDirectory(path, entries);
-            if (err == 2 || err == 3) err = 0; // папку видалили під час сканування — вважаємо порожньою
+            if (err == Native.ERROR_FILE_NOT_FOUND || err == Native.ERROR_PATH_NOT_FOUND) err = 0; // папку видалили під час сканування — вважаємо порожньою
             if (err != 0)
             {
                 dir.Error = err;
@@ -1081,8 +1139,8 @@ namespace DiskUsage
             drivesList.Columns.Add("Обсяг", Dpi(90), HorizontalAlignment.Right);
             drivesList.Columns.Add("Зайнято", Dpi(90), HorizontalAlignment.Right);
             drivesList.Columns.Add("Вільно", Dpi(90), HorizontalAlignment.Right);
-            drivesList.Columns.Add("Заповнення", Dpi(260));
-            SetupShareBar(drivesList, 6, it =>
+            var fillColumn = drivesList.Columns.Add("Заповнення", Dpi(260));
+            SetupShareBar(drivesList, fillColumn.Index, it =>
             {
                 var d = it.Tag as DriveInfo;
                 if (d == null) return 0;
@@ -1182,10 +1240,10 @@ namespace DiskUsage
             extList = new BufferedListView { SmallImageList = icons };
             extList.Columns.Add("Розширення", Dpi(180));
             extList.Columns.Add("На диску", Dpi(90), HorizontalAlignment.Right);
-            extList.Columns.Add("Частка", Dpi(200));
+            var shareColumn = extList.Columns.Add("Частка", Dpi(200));
             extList.Columns.Add("Файлів", Dpi(100), HorizontalAlignment.Right);
             extList.Columns.Add("Середній розмір", Dpi(110), HorizontalAlignment.Right);
-            SetupShareBar(extList, 2, it => { var r = it.Tag as ExtRow; return r == null ? 0 : r.Share; },
+            SetupShareBar(extList, shareColumn.Index, it => { var r = it.Tag as ExtRow; return r == null ? 0 : r.Share; },
                           f => Color.FromArgb(15, 157, 88));
             tabExt.Controls.Add(extList);
             tabExt.Controls.Add(MakeHint("Статистика за весь останній скан; після видалень оновиться при пересканувані."));
@@ -1244,7 +1302,7 @@ namespace DiskUsage
         ListViewItem MakeFolderItem(Node n)
         {
             // У назві показуємо лише власні проблеми вузла; «не прочитано всередині» — у рядку стану
-            string problem = n.Error != 0 || n.Incomplete ? n.Problem : null;
+            string problem = n.HasOwnProblem ? n.Problem : null;
             var it = new ListViewItem(problem == null ? n.Name : n.Name + "   (" + problem + ")", IconFor(n)) { Tag = n };
             if (n.Error != 0) it.ForeColor = Color.Firebrick;
             else if (n.Incomplete) it.ForeColor = Color.DarkOrange;
@@ -1392,11 +1450,11 @@ namespace DiskUsage
             big.Sort(Node.BySizeDesc);
             if (big.Count > TopFilesLimit) big.RemoveRange(TopFilesLimit, big.Count - TopFilesLimit);
             topFiles = big.ToArray();
-            filesSort.Column = FColSize; filesSort.Ascending = false;
+            filesSort.Reset();
             filesList.ResetVirtual(topFiles.Length);
 
             FillExtList(sc);
-            folderSort.Column = ColSize; folderSort.Ascending = false;
+            folderSort.Reset();
             tabs.SelectedTab = tabFolders;
             ShowNode(root);
 
@@ -1481,7 +1539,7 @@ namespace DiskUsage
                 "файлів: " + Display.Num(current.Files),
                 "папок: " + Display.Num(current.Dirs)
             };
-            if (current.Problem != null) parts.Add("⚠ " + current.Problem + (current.Error != 0 || current.Incomplete ? " — цифри неповні" : ""));
+            if (current.Problem != null) parts.Add("⚠ " + current.Problem + (current.HasOwnProblem ? " — цифри неповні" : ""));
             if (current == rootNode && !rootNode.Incomplete && driveUsed > 0)
             {
                 // Не скановане місце: системні метадані, недоступні папки, тіньові копії, кошик з цього сеансу
@@ -1604,21 +1662,25 @@ namespace DiskUsage
                                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
 
+            long usedBefore = driveUsed;
             bool aborted;
             int rc = Native.MoveToRecycleBin(Handle, path, out aborted);
             bool stillExists = File.Exists(path) || Directory.Exists(path);
             if (stillExists)
             {
                 if (aborted) { statusLabel.Text = "Видалення скасовано: " + path; return; }
-                MessageBox.Show(this, "Не вдалося видалити повністю (код " + rc + "):\n" + path +
+                MessageBox.Show(this, "Не вдалося видалити повністю: " + Native.DescribeShellError(rc) + "\n" + path +
                                       "\n\nЯкщо частину вмісту видалено, натисніть «Пересканувати», щоб оновити цифри.",
                                 Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
             n.Detach();
-            if (recyclable) recycledBytes += n.Size;
             RefreshDriveUsed();
+            // У кошику лишилося те, що не звільнилося на диску. Якщо оболонка видалила назавжди
+            // (кошик вимкнено або завеликий файл), місце звільнилось і в кошик нічого не додаємо.
+            if (usedBefore >= 0 && driveUsed >= 0)
+                recycledBytes += Math.Max(0, Math.Min(n.Size, n.Size - (usedBefore - driveUsed)));
             topFiles = topFiles.Where(f => !f.IsUnder(n)).ToArray();
             filesList.ResetVirtual(topFiles.Length);
             ShowNode(current != null && current.IsUnder(n) ? n.Parent : current);
