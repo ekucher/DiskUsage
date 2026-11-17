@@ -79,6 +79,8 @@ namespace DiskUsage
         string diffTitle = "";
         string diffRootName = "";   // корінь порівняних дерев (шляхи в списку — відносно нього)
         int snapListVersion;        // щоб застарілий фоновий перелік не перезаписав новіший
+        int diffVersion;            // щоб застарілий результат порівняння не перезаписав новіший або очищений
+        readonly object treeLock = new object();   // живе дерево змінюють лише під цим замком; фонові читачі (знімок, копія для порівняння) беруть його на час обходу
 
         void BuildChangesTab()
         {
@@ -170,6 +172,7 @@ namespace DiskUsage
         void OnScanCompleted(Node previousRoot, bool completed)
         {
             SetDefaultDupFolder(rootNode.Name);
+            diffVersion++;   // порівняння, розпочате до цього скану, застаріло
             if (previousRoot == null || !string.Equals(previousRoot.Name, rootNode.Name, StringComparison.OrdinalIgnoreCase))
                 ClearDiff("Виберіть знімок і натисніть «Порівняти з поточним» (або подвійний клік), або виділіть два знімки.");
             if (completed && snapAutoSave.Checked) SaveSnapshotInBackground();
@@ -178,15 +181,20 @@ namespace DiskUsage
 
         void SaveSnapshotInBackground()
         {
-            var tree = CloneTree(rootNode, null);   // фоновий потік читає копію: живе дерево змінюють видалення
+            // Копію дерева не робимо (вона подвоює пам'ять і заморожує інтерфейс на великих деревах): фоновий потік
+            // серіалізує живе дерево в компактний буфер під treeLock — видалення й розгортання груп чекають цей
+            // короткий обхід без диска, а стиснення й запис на диск уже йдуть без замка.
+            var tree = rootNode;
             DateTime taken = scanTime;
             var t = new Thread(() =>
             {
                 string error = null;
                 try
                 {
-                    Snapshots.Save(tree, taken);
-                    Snapshots.Prune(tree.Name, SnapshotsKept);
+                    Snapshots.Captured captured;
+                    lock (treeLock) captured = Snapshots.Capture(tree, taken);
+                    Snapshots.Save(captured);
+                    Snapshots.Prune(captured.Root, SnapshotsKept);
                 }
                 catch (Exception ex) { error = ex.Message; }
                 Ui(() =>
@@ -197,7 +205,7 @@ namespace DiskUsage
                         statusLabel.Text += "   •   знімок збережено";
                     RefreshSnapshotList();
                 });
-            }) { IsBackground = true };
+            }) { IsBackground = false };   // не фоновий: закриття вікна одразу після скану не губить знімок і не лишає *.tmp
             t.Start();
         }
 
@@ -273,7 +281,7 @@ namespace DiskUsage
             var sel = SelectedSnapshots();
             if (sel.Count != 1 || rootNode == null || scanning) return;
             var snap = sel[0];
-            var current = CloneTree(rootNode, null);
+            var current = rootNode;   // копію робить фоновий потік під treeLock
             string title = "Знімок " + snap.Taken.ToString("yyyy-MM-dd HH:mm") + "  →  поточний скан " +
                            (scanTime == DateTime.MinValue ? "" : scanTime.ToString("yyyy-MM-dd HH:mm"));
             LoadAndCompare(new[] { snap.File }, current, title);
@@ -291,23 +299,30 @@ namespace DiskUsage
         /// <summary>Читає знімки у фоновому потоці й порівнює: старіший — files[0], новіший — files[1] або current.</summary>
         void LoadAndCompare(string[] files, Node current, string title)
         {
-            ClearDiff("Читаю знімок…");
+            ClearDiff("Читаю знімок…");   // збільшує diffVersion
+            int version = diffVersion;
             Cursor = Cursors.AppStarting;
             long minDelta = DiffMinDeltas[Math.Max(0, diffMinDelta.SelectedIndex)];
             var t = new Thread(() =>
             {
-                Node older = null, newer = current;
+                Node older = null, newer = null;
                 List<DiffRow> rows = null;
                 string error = null;
                 try
                 {
                     older = Snapshots.Load(files[0]);
-                    if (newer == null) newer = Snapshots.Load(files[1]);
+                    if (current != null)
+                    {
+                        // Незалежна копія поточного дерева: порівняння тримає її, поки користувач видаляє файли в живому
+                        lock (treeLock) newer = CloneTree(current, null);
+                    }
+                    else newer = Snapshots.Load(files[1]);
                     rows = Snapshots.Compare(older, newer, minDelta);
                 }
                 catch (Exception ex) { error = ex.Message; }
                 Ui(() =>
                 {
+                    if (version != diffVersion) return;   // тим часом почали інше порівняння, очистили результат або пересканували
                     Cursor = Cursors.Default;
                     if (error != null) { ClearDiff("⚠ " + error); return; }
                     diffOld = older; diffNew = newer; diffTitle = title;
@@ -323,6 +338,7 @@ namespace DiskUsage
             if (diffOld == null || diffNew == null) return;
             long minDelta = DiffMinDeltas[Math.Max(0, diffMinDelta.SelectedIndex)];
             Node older = diffOld, newer = diffNew;
+            int version = ++diffVersion;
             Cursor = Cursors.AppStarting;
             var t = new Thread(() =>
             {
@@ -330,8 +346,8 @@ namespace DiskUsage
                 try { rows = Snapshots.Compare(older, newer, minDelta); } catch (Exception ex) { error = ex.Message; }
                 Ui(() =>
                 {
+                    if (version != diffVersion) return;   // тим часом порівняли інше або очистили результат
                     Cursor = Cursors.Default;
-                    if (older != diffOld) return;   // тим часом порівняли інше
                     if (error != null) ClearDiff("⚠ " + error); else ShowDiff(rows);
                 });
             }) { IsBackground = true };
@@ -340,6 +356,8 @@ namespace DiskUsage
 
         void ClearDiff(string message)
         {
+            diffVersion++;
+            Cursor = Cursors.Default;
             diffOld = diffNew = null;
             if (diffList == null) { diffRows = new DiffRow[0]; return; }
             diffList.ReplaceRows(() => diffRows = new DiffRow[0], 0);
