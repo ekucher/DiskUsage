@@ -204,12 +204,13 @@ namespace DiskUsage
 
         // ── Читання папки через GetFileInformationByHandleEx: дає і AllocationSize, і FileId за один прохід ──
 
-        const uint FILE_LIST_DIRECTORY = 0x1, FILE_SHARE_ALL = 0x7, OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        const uint FILE_LIST_DIRECTORY = 0x1;
+        public const uint FILE_SHARE_ALL = 0x7, OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
         const int FileIdBothDirectoryInfo = 10;
         const int DirBufferSize = 64 * 1024;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+        public static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
                                                  uint disposition, uint flags, IntPtr template);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -1026,6 +1027,13 @@ namespace DiskUsage
 
         public bool IsSolidState { get { return Kind == MediaKind.Ssd || Kind == MediaKind.NvmeSsd; } }
 
+        /// <summary>Фізичний локальний носій, з яким працює оптимізатор Windows (не мережевий, не віртуальний, тип відомий).</summary>
+        public bool IsPhysical { get { return Kind != MediaKind.Unknown && Kind != MediaKind.Virtual; } }
+
+        /// <summary>Вибірково дефрагментуємо лише достеменно відомий HDD: якщо тип не визначився,
+        /// за ним може ховатися SSD (напр. NVMe за RAID-контролером), а його дефрагментація лише зношує.</summary>
+        public bool CanDefragment { get { return Kind == MediaKind.Hdd; } }
+
         public string Label
         {
             get
@@ -1057,17 +1065,14 @@ namespace DiskUsage
     static class Storage
     {
         const uint FILE_READ_ATTRIBUTES = 0x80, SYNCHRONIZE = 0x100000, GENERIC_READ = 0x80000000;
-        const uint FILE_SHARE_ALL = 0x7, OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        const uint FILE_SHARE_ALL = Native.FILE_SHARE_ALL, OPEN_EXISTING = Native.OPEN_EXISTING,
+                   FILE_FLAG_BACKUP_SEMANTICS = Native.FILE_FLAG_BACKUP_SEMANTICS;
         const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400;
         public const uint FSCTL_GET_RETRIEVAL_POINTERS = 0x90073, FSCTL_GET_VOLUME_BITMAP = 0x9006F, FSCTL_MOVE_FILE = 0x90074;
         public const int ERROR_HANDLE_EOF = 38, ERROR_MORE_DATA = 234;
 
         const int StorageDeviceProperty = 0, StorageDeviceSeekPenaltyProperty = 7;
         const int BusTypeUsb = 7, BusTypeVirtual = 14, BusTypeFileBackedVirtual = 15, BusTypeNvme = 17;
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
-                                                 uint disposition, uint flags, IntPtr template);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inSize,
@@ -1121,7 +1126,7 @@ namespace DiskUsage
             string device = VolumeDevice(path);
             if (device == null) return info;
             // Доступ 0: властивості пристрою читаються без прав адміністратора
-            using (var h = CreateFileW(device, 0, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+            using (var h = Native.CreateFileW(device, 0, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
             {
                 if (h.IsInvalid) return info;
                 // STORAGE_DEVICE_DESCRIPTOR: VendorIdOffset @12, ProductIdOffset @16, BusType @28
@@ -1166,7 +1171,7 @@ namespace DiskUsage
         /// <summary>Відкриває файл лише для читання атрибутів: цього досить, щоб дізнатися й змінити розміщення.</summary>
         public static SafeFileHandle OpenForLayout(string path)
         {
-            return CreateFileW(Native.LongPath(path), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_ALL, IntPtr.Zero,
+            return Native.CreateFileW(Native.LongPath(path), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_ALL, IntPtr.Zero,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
         }
 
@@ -1175,7 +1180,7 @@ namespace DiskUsage
         {
             string device = VolumeDevice(anyPathOnVolume);
             if (device == null) throw new IOException("Не вдалося визначити том для " + anyPathOnVolume);
-            var h = CreateFileW(device, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            var h = Native.CreateFileW(device, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
             if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
             return h;
         }
@@ -1237,7 +1242,7 @@ namespace DiskUsage
         }
 
         /// <summary>Обходить усі файли під dir (без junction і точок монтування, тобто в межах тому).</summary>
-        public static void WalkFiles(string dir, Action<string, DirEntry> onFile, Func<bool> cancelled)
+        public static void WalkFiles(string dir, Action<string> onFile, Func<bool> cancelled)
         {
             var stack = new Stack<string>();
             stack.Push(dir.EndsWith("\\") ? dir : dir + "\\");
@@ -1253,7 +1258,7 @@ namespace DiskUsage
                     {
                         if ((e.Attributes & Native.ATTR_REPARSE) == 0) stack.Push(path + e.Name + "\\");
                     }
-                    else if ((e.Attributes & Native.ATTR_REPARSE) == 0) onFile(path + e.Name, e);
+                    else if ((e.Attributes & Native.ATTR_REPARSE) == 0) onFile(path + e.Name);
                 }
             }
         }
@@ -1263,7 +1268,7 @@ namespace DiskUsage
 
     sealed class DefragResult
     {
-        public string Path, Note;
+        public string Note;
         public int Before, After;
         public DefragOutcome Outcome;
     }
@@ -1283,6 +1288,10 @@ namespace DiskUsage
         byte[] bitmap;                        // знімок карти тому: 1 біт на кластер, 1 — зайнятий
         long totalClusters;
         long searchFrom;                      // next-fit: наступний пошук продовжує з місця попереднього розміщення
+        // Верхня межа довжини вільної ділянки. Знімок карти лише заповнюється (звільнене переносом не повертаємо),
+        // тож після невдалого повного пошуку більших ділянок уже не буде — на майже повному диску це рятує
+        // від повторного перебору всієї карти для кожного великого файлу.
+        long longestFreeRun = long.MaxValue;
 
         public Defragmenter(string anyPathOnVolume)
         {
@@ -1326,46 +1335,56 @@ namespace DiskUsage
             for (long c = start; c < start + count; c++) bitmap[c >> 3] |= (byte)(1 << (int)(c & 7));
         }
 
-        /// <summary>Шукає суцільну вільну ділянку з need кластерів: спершу від останнього розміщення до кінця, потім з початку.</summary>
+        /// <summary>Шукає суцільну вільну ділянку з need кластерів: спершу від останнього розміщення до кінця,
+        /// потім з початку — до searchFrom + need, щоб не загубити ділянку, яка перетинає точку продовження.</summary>
         bool FindFreeRun(long need, out long start)
         {
-            return FindFreeRun(need, searchFrom, totalClusters, out start) || FindFreeRun(need, 0, searchFrom, out start);
+            start = -1;
+            if (need > longestFreeRun) return false;
+            long longest = 0;
+            if (FindFreeRun(need, searchFrom, totalClusters, ref longest, out start)) return true;
+            if (FindFreeRun(need, 0, Math.Min(totalClusters, searchFrom + need), ref longest, out start)) return true;
+            longestFreeRun = longest;
+            return false;
         }
 
-        bool FindFreeRun(long need, long from, long to, out long start)
+        /// <summary>Перша вільна ділянка з need кластерів у [from, to). longest — найдовша вільна ділянка, яку побачили.</summary>
+        bool FindFreeRun(long need, long from, long to, ref long longest, out long start)
         {
             start = -1;
-            long run = 0;
+            long run = 0, runStart = -1;
             long lcn = from;
             while (lcn < to)
             {
-                // Байти карти, повністю зайняті або повністю вільні, обробляємо цілком
-                if ((lcn & 7) == 0 && lcn + 8 <= to)
+                // Байти карти, повністю зайняті або повністю вільні, обробляємо цілком, решту — по біту
+                int step;
+                bool free;
+                if ((lcn & 7) == 0 && lcn + 8 <= to && (bitmap[lcn >> 3] == 0 || bitmap[lcn >> 3] == 0xFF))
                 {
-                    byte b = bitmap[lcn >> 3];
-                    if (b == 0xFF) { run = 0; lcn += 8; continue; }
-                    if (b == 0)
-                    {
-                        if (run == 0) start = lcn;
-                        run += 8; lcn += 8;
-                        if (run >= need) return true;
-                        continue;
-                    }
+                    step = 8;
+                    free = bitmap[lcn >> 3] == 0;
                 }
-                if (IsFree(lcn))
+                else
                 {
-                    if (run == 0) start = lcn;
-                    if (++run >= need) return true;
+                    step = 1;
+                    free = IsFree(lcn);
+                }
+                if (free)
+                {
+                    if (run == 0) runStart = lcn;
+                    run += step;
+                    if (run > longest) longest = run;
+                    if (run >= need) { start = runStart; return true; }
                 }
                 else run = 0;
-                lcn++;
+                lcn += step;
             }
             return false;
         }
 
         public DefragResult DefragFile(string path, Func<bool> cancelled)
         {
-            var r = new DefragResult { Path = path };
+            var r = new DefragResult();
             using (var h = Storage.OpenForLayout(path))
             {
                 if (h.IsInvalid) return Fail(r, Marshal.GetLastWin32Error());
@@ -1397,7 +1416,21 @@ namespace DiskUsage
                     searchFrom = target + clusters;
 
                     lastError = MoveAll(h, extents, target, cancelled);
-                    if (Storage.GetExtents(h, extents) == 0) r.After = Storage.CountFragments(extents);
+
+                    // Перечитуємо розміщення в окремий список: якщо це не вдасться, старий лишається цілим,
+                    // а звіт чесно каже, що результат невідомий (а не «вже суцільний»)
+                    var now = new List<Extent>();
+                    int readErr = Storage.GetExtents(h, now);
+                    if (readErr != 0)
+                    {
+                        r.Outcome = DefragOutcome.Failed;
+                        r.Note = "файл перенесено" + (lastError == 0 ? "" : " частково") +
+                                 ", але не вдалося перевірити результат: " + new Win32Exception(readErr).Message;
+                        return r;
+                    }
+                    extents = now;
+                    r.After = Storage.CountFragments(extents);
+
                     if (lastError == 0)
                     {
                         r.Outcome = r.After < r.Before ? DefragOutcome.Defragmented : DefragOutcome.AlreadyContiguous;
@@ -1405,6 +1438,14 @@ namespace DiskUsage
                     }
                     if (lastError == CancelledCode) { r.Outcome = DefragOutcome.Cancelled; return r; }
                     // Ділянку встиг зайняти інший процес або її не можна використати (напр. зарезервована зона MFT) — шукаємо іншу
+                }
+                // Файли, які система тримає відкритими без права переміщення (pagefile.sys, реєстр), NTFS не переносить:
+                // це не збій, а очікуване обмеження — показуємо як «пропущено»
+                if (lastError == Native.ERROR_ACCESS_DENIED && r.After == r.Before)
+                {
+                    r.Outcome = DefragOutcome.Skipped;
+                    r.Note = "файл зайнятий системою, NTFS не дозволяє його переносити";
+                    return r;
                 }
                 return Fail(r, lastError);
             }
@@ -1798,8 +1839,7 @@ namespace DiskUsage
                 if (root == null) { e.Cancel = true; return; }
                 MediaInfo media;
                 driveMedia.TryGetValue(root, out media);
-                bool local = media != null && media.Kind != MediaKind.Unknown && media.Kind != MediaKind.Virtual;
-                miDriveAnalyze.Enabled = miDriveOptimize.Enabled = local;
+                miDriveAnalyze.Enabled = miDriveOptimize.Enabled = media != null && media.IsPhysical;
                 miDriveOptimize.Text = media != null && media.IsSolidState ? "Оптимізувати диск (TRIM для SSD)…" : "Оптимізувати диск (дефрагментація)…";
             };
             drivesList.ContextMenuStrip = drivesCtx;
@@ -1832,6 +1872,7 @@ namespace DiskUsage
             folderList.ColumnClick += (s, e) =>
             {
                 folderSort.Click(e.Column, e.Column == ColName);
+                if (e.Column == ColFrags) PrefetchFragments(curItems);
                 if (current != null) ShowNode(current, SelectedNode(folderList, curItems));
             };
             folderList.SelectedIndexChanged += (s, e) =>
@@ -1915,7 +1956,7 @@ namespace DiskUsage
             switch (column)
             {
                 case ColName: return Node.ByName;
-                case ColFrags: return (a, b) => FragValue(a).CompareTo(FragValue(b));
+                case ColFrags: return ByFragments;
                 case ColLogical: return (a, b) => a.Logical.CompareTo(b.Logical);
                 case ColFiles: return (a, b) => a.Files.CompareTo(b.Files);
                 case ColDirs: return (a, b) => a.Dirs.CompareTo(b.Dirs);
@@ -1928,7 +1969,7 @@ namespace DiskUsage
             switch (column)
             {
                 case FColName: return Node.ByName;
-                case FColFrags: return (a, b) => FragValue(a).CompareTo(FragValue(b));
+                case FColFrags: return ByFragments;
                 case FColModified: return (a, b) => a.Modified.CompareTo(b.Modified);
                 case FColLocation:
                     return (a, b) => string.Compare(a.Parent.FullPath, b.Parent.FullPath, StringComparison.CurrentCultureIgnoreCase);
@@ -1981,7 +2022,8 @@ namespace DiskUsage
 
         // ─── Фрагментація ───
 
-        int? Fragments(Node n)
+        /// <summary>Кількість фрагментів файлу з кешу (рахується при першому зверненні); null — папка, група, вимкнено або невідомо.</summary>
+        int? CachedFragments(Node n)
         {
             if (!fragColumnActive || n.Kind != NodeKind.File) return null;
             int? f;
@@ -1996,18 +2038,23 @@ namespace DiskUsage
         string FragText(Node n)
         {
             if (!fragColumnActive || n.Kind != NodeKind.File) return "";
-            int? f = Fragments(n);
+            int? f = CachedFragments(n);
             return f.HasValue ? Display.Num(f.Value) : "?";
         }
 
-        /// <summary>Для сортування: папки й невідомі значення — внизу.</summary>
-        int FragValue(Node n) { int? f = Fragments(n); return f.HasValue ? f.Value : -1; }
+        /// <summary>Порівняння за фрагментами для обох списків: папки й невідомі значення — найменші.</summary>
+        int ByFragments(Node a, Node b)
+        {
+            int? fa = CachedFragments(a), fb = CachedFragments(b);
+            return (fa ?? -1).CompareTo(fb ?? -1);
+        }
 
+        /// <summary>Рахує фрагменти наперед (з курсором очікування), щоб сортування не «замерзало» без пояснення.</summary>
         void PrefetchFragments(IEnumerable<Node> nodes)
         {
             if (!fragColumnActive) return;
             Cursor = Cursors.WaitCursor;
-            try { foreach (var n in nodes) Fragments(n); }
+            try { foreach (var n in nodes) CachedFragments(n); }
             finally { Cursor = Cursors.Default; }
         }
 
@@ -2050,7 +2097,8 @@ namespace DiskUsage
                        "а не дефрагментацію: SSD вона не пришвидшує, а лише зайво зношує.";
             else
                 what = "Windows дефрагментує й оптимізує диск " + drive + " (" + media.Label + "). " +
-                       "Це може тривати від хвилин до кількох годин; комп'ютером тим часом можна користуватися.";
+                       "Це може тривати від хвилин до кількох годин; комп'ютером тим часом можна користуватися." +
+                       LowFreeSpaceNote(root, "Windows радить мати хоча б 15% вільного місця, інакше дефрагментація буде неповною");
             if (MessageBox.Show(this, what + "\n\nВідкриється окреме вікно з прогресом (Windows попросить підтвердити права адміністратора). " +
                                       "Зупинити — Ctrl+C у тому вікні.\n\nПродовжити?",
                                 analyzeOnly ? "Аналіз фрагментації" : "Оптимізація диска", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
@@ -2081,43 +2129,53 @@ namespace DiskUsage
             }
 
             var media = Storage.QueryMedia(path);
-            new JobDialog(this, "Аналіз фрагментації — " + path).Run(d =>
+            new JobDialog(this, "Аналіз фрагментації — " + path).Run(job =>
             {
-                d.Log("Папка: " + path);
-                d.Log("Носій: " + media.Label + (media.Model.Length > 0 ? " (" + media.Model + ")" : ""));
-                if (media.IsSolidState) d.Log("Це SSD: фрагментація на ньому майже не впливає на швидкість, дефрагментація не потрібна.");
-                d.Log("");
-                long files = 0, fragmented = 0, extra = 0, unreadable = 0;
-                var worst = new List<KeyValuePair<string, int>>();
-                Comparison<KeyValuePair<string, int>> byFragmentsDesc = (a, b) => b.Value.CompareTo(a.Value);
-                Storage.WalkFiles(path, (file, entry) =>
-                {
-                    files++;
-                    int? f = Storage.Fragments(file);
-                    if (f == null) unreadable++;
-                    else if (f.Value > 1)
-                    {
-                        fragmented++;
-                        extra += f.Value - 1;
-                        worst.Add(new KeyValuePair<string, int>(file, f.Value));
-                        if (worst.Count > 1000) { worst.Sort(byFragmentsDesc); worst.RemoveRange(100, worst.Count - 100); }
-                    }
-                    if (files % 250 == 0) d.Progress("Перевірено файлів: " + Display.Num(files) + ", фрагментованих: " + Display.Num(fragmented) + "   " + file, 0, 0);
-                }, () => d.Cancelled);
+                job.Log("Папка: " + path);
+                job.Log("Носій: " + media.Label + (media.Model.Length > 0 ? " (" + media.Model + ")" : ""));
+                if (media.IsSolidState) job.Log("Це SSD: фрагментація на ньому майже не впливає на швидкість, дефрагментація не потрібна.");
+                job.Log("");
 
-                d.Progress(d.Cancelled ? "Зупинено — результат неповний" : "Готово", 1, 1);
-                d.Log("Файлів перевірено: " + Display.Num(files) + (d.Cancelled ? " (зупинено, результат неповний)" : ""));
-                d.Log("Фрагментованих: " + Display.Num(fragmented) + (files > 0 ? " (" + Display.Pct((double)fragmented / files) + ")" : "") +
-                      ", зайвих фрагментів: " + Display.Num(extra));
-                if (unreadable > 0) d.Log("Не вдалося прочитати: " + Display.Num(unreadable) + " (немає доступу)");
-                if (worst.Count > 0)
+                var scan = ScanFragmentation(path, true, job);
+                long extraFragments = scan.Fragmented.Sum(f => (long)f.Value - 1);
+                job.Progress(job.Cancelled ? "Зупинено — результат неповний" : "Готово", 1, 1);
+                job.Log("Файлів перевірено: " + Display.Num(scan.Files) + (job.Cancelled ? " (зупинено, результат неповний)" : ""));
+                job.Log("Фрагментованих: " + Display.Num(scan.Fragmented.Count) +
+                        (scan.Files > 0 ? " (" + Display.Pct((double)scan.Fragmented.Count / scan.Files) + ")" : "") +
+                        ", зайвих фрагментів: " + Display.Num(extraFragments));
+                if (scan.Unreadable > 0) job.Log("Не вдалося прочитати: " + Display.Num(scan.Unreadable) + " (немає доступу)");
+                if (scan.Fragmented.Count > 0)
                 {
-                    worst.Sort(byFragmentsDesc);
-                    d.Log("");
-                    d.Log("Найбільш фрагментовані:");
-                    foreach (var w in worst.Take(30)) d.Log(string.Format("{0,8}  {1}", Display.Num(w.Value), w.Key));
+                    job.Log("");
+                    job.Log("Найбільш фрагментовані:");
+                    foreach (var worst in scan.Fragmented.OrderByDescending(f => f.Value).Take(30))
+                        job.Log(string.Format("{0,8}  {1}", Display.Num(worst.Value), worst.Key));
                 }
             });
+        }
+
+        sealed class FragmentationScan
+        {
+            public long Files, Unreadable;
+            public readonly List<KeyValuePair<string, int>> Fragmented = new List<KeyValuePair<string, int>>();   // шлях → фрагментів
+        }
+
+        /// <summary>Перевіряє файл або всі файли папки і збирає фрагментовані; прогрес показує у вікні job.</summary>
+        static FragmentationScan ScanFragmentation(string path, bool isDir, JobDialog job)
+        {
+            var scan = new FragmentationScan();
+            Action<string> check = file =>
+            {
+                scan.Files++;
+                int? fragments = Storage.Fragments(file);
+                if (fragments == null) scan.Unreadable++;
+                else if (fragments.Value > 1) scan.Fragmented.Add(new KeyValuePair<string, int>(file, fragments.Value));
+                if (scan.Files % 250 == 0)
+                    job.Progress("Перевірено файлів: " + Display.Num(scan.Files) + ", фрагментованих: " + Display.Num(scan.Fragmented.Count) + "   " + file, 0, 0);
+            };
+            if (isDir) Storage.WalkFiles(path, check, () => job.Cancelled);
+            else check(path);
+            return scan;
         }
 
         void DefragNode(Node n)
@@ -2132,82 +2190,74 @@ namespace DiskUsage
                 return;
             }
             var media = Storage.QueryMedia(path);
-            if (media.IsSolidState)
+            if (!media.CanDefragment)
             {
-                MessageBox.Show(this, "Цей диск — " + media.Label + ". SSD не потребує дефрагментації: швидкість від неї не зростає, " +
-                                      "а зайві записи зношують накопичувач.\n\nДля SSD скористайтеся вкладкою «Диски» → правий клік → «Оптимізувати диск» (TRIM).",
+                string why = media.IsSolidState
+                    ? "Цей диск — " + media.Label + ". SSD не потребує дефрагментації: швидкість від неї не зростає, а зайві записи зношують накопичувач."
+                    : "Не вдалося визначити, що цей диск — HDD (тип носія: " + media.Label + "). За ним може бути SSD, тому вибіркова дефрагментація вимкнена.";
+                MessageBox.Show(this, why + "\n\nСкористайтеся вкладкою «Диски» → правий клік → «Оптимізувати диск»: " +
+                                      "Windows сама вибере, що потрібно цьому носію — дефрагментацію чи TRIM.",
                                 Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (!EnsureAdmin("Дефрагментація")) return;
 
-            long clusterSize; double freeShare;
-            bool haveSpace = Storage.ClusterInfo(path, out clusterSize, out freeShare);
-            string notes = "";
-            if (media.Kind == MediaKind.Unknown) notes += "\n\n⚠ Не вдалося визначити тип носія. Якщо це SSD — дефрагментація йому не потрібна.";
-            if (haveSpace && freeShare < 0.1) notes += "\n\n⚠ Вільно лише " + Display.Pct(freeShare) + " тому — для великих файлів може не знайтися суцільного місця.";
+            string notes = LowFreeSpaceNote(path, "для великих файлів може не знайтися суцільного місця");
             if (MessageBox.Show(this, "Дефрагментувати " + (n.IsDir ? "усі файли в папці" : "файл") + "?\n\n" + path + "\n\nНосій: " + media.Label +
                                       "\n\nФайли переносяться штатним механізмом NTFS: вміст не змінюється, а якщо перенести не вдасться — файл лишиться як був. " +
                                       "Зайняті системою файли буде пропущено." + notes,
                                 "Дефрагментація", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                 return;
 
-            new JobDialog(this, "Дефрагментація — " + path).Run(d =>
+            new JobDialog(this, "Дефрагментація — " + path).Run(job =>
             {
                 // 1. Знаходимо фрагментовані файли
-                var todo = new List<string>();
-                long files = 0;
-                if (n.IsDir)
-                {
-                    Storage.WalkFiles(path, (file, entry) =>
-                    {
-                        files++;
-                        int? f = Storage.Fragments(file);
-                        if (f > 1) todo.Add(file);
-                        if (files % 250 == 0) d.Progress("Пошук фрагментованих файлів: перевірено " + Display.Num(files) + ", знайдено " + Display.Num(todo.Count), 0, 0);
-                    }, () => d.Cancelled);
-                }
-                else
-                {
-                    files = 1;
-                    int? f = Storage.Fragments(path);
-                    if (f > 1) todo.Add(path);
-                }
-                d.Log("Перевірено файлів: " + Display.Num(files) + ", фрагментованих: " + Display.Num(todo.Count));
-                if (d.Cancelled) { d.Log("Зупинено."); d.Progress("Зупинено", 0, 1); return; }
-                if (todo.Count == 0) { d.Log("Дефрагментувати нічого."); d.Progress("Готово — фрагментованих файлів немає", 1, 1); return; }
+                var scan = ScanFragmentation(path, n.IsDir, job);
+                var todo = scan.Fragmented;
+                job.Log("Перевірено файлів: " + Display.Num(scan.Files) + ", фрагментованих: " + Display.Num(todo.Count));
+                if (job.Cancelled) { job.Log("Зупинено."); job.Progress("Зупинено", 0, 1); return; }
+                if (todo.Count == 0) { job.Log("Дефрагментувати нічого."); job.Progress("Готово — фрагментованих файлів немає", 1, 1); return; }
 
                 // 2. Переносимо кожен у суцільну вільну ділянку
-                d.Log("Читаю карту вільного місця тому…");
-                int ok = 0, already = 0, skipped = 0, failed = 0;
-                long before = 0, after = 0;
-                using (var defrag = new Defragmenter(path))
+                job.Log("Читаю карту вільного місця тому…");
+                int defragmented = 0, alreadyContiguous = 0, skipped = 0, failed = 0;
+                long fragmentsBefore = 0, fragmentsAfter = 0;
+                using (var defragmenter = new Defragmenter(path))
                 {
-                    for (int i = 0; i < todo.Count && !d.Cancelled; i++)
+                    for (int i = 0; i < todo.Count && !job.Cancelled; i++)
                     {
-                        d.Progress("[" + (i + 1) + "/" + todo.Count + "] " + todo[i], i, todo.Count);
-                        var r = defrag.DefragFile(todo[i], () => d.Cancelled);
-                        before += r.Before; after += r.After;
-                        switch (r.Outcome)
+                        string file = todo[i].Key;
+                        job.Progress("[" + (i + 1) + "/" + todo.Count + "] " + file, i, todo.Count);
+                        var result = defragmenter.DefragFile(file, () => job.Cancelled);
+                        fragmentsBefore += result.Before; fragmentsAfter += result.After;
+                        switch (result.Outcome)
                         {
                             case DefragOutcome.Defragmented:
-                                ok++;
-                                d.Log(string.Format("✓ {0} → {1}  {2}", r.Before, r.After, r.Path));
+                                defragmented++;
+                                job.Log(string.Format("✓ {0} → {1}  {2}", result.Before, result.After, file));
                                 break;
-                            case DefragOutcome.AlreadyContiguous: already++; break;
-                            case DefragOutcome.Skipped: skipped++; d.Log("– пропущено (" + r.Note + "): " + r.Path); break;
-                            case DefragOutcome.Failed: failed++; d.Log("✗ " + r.Note + ": " + r.Path); break;
-                            case DefragOutcome.Cancelled: d.Log("■ зупинено посеред файлу (" + r.Before + " → " + r.After + "): " + r.Path); break;
+                            case DefragOutcome.AlreadyContiguous: alreadyContiguous++; break;
+                            case DefragOutcome.Skipped: skipped++; job.Log("– пропущено (" + result.Note + "): " + file); break;
+                            case DefragOutcome.Failed: failed++; job.Log("✗ " + result.Note + ": " + file); break;
+                            case DefragOutcome.Cancelled: job.Log("■ зупинено посеред файлу (" + result.Before + " → " + result.After + "): " + file); break;
                         }
                     }
                 }
-                d.Log("");
-                d.Log((d.Cancelled ? "Зупинено. " : "Готово. ") + "Дефрагментовано: " + ok + ", пропущено: " + skipped + ", помилок: " + failed +
-                      (already > 0 ? ", вже суцільні: " + already : ""));
-                d.Log("Фрагментів у цих файлах: було " + Display.Num(before) + " → стало " + Display.Num(after));
-                d.Progress(d.Cancelled ? "Зупинено" : "Готово", 1, 1);
+                job.Log("");
+                job.Log((job.Cancelled ? "Зупинено. " : "Готово. ") + "Дефрагментовано: " + defragmented + ", пропущено: " + skipped +
+                        ", помилок: " + failed + (alreadyContiguous > 0 ? ", вже суцільні: " + alreadyContiguous : ""));
+                job.Log("Фрагментів у цих файлах: було " + Display.Num(fragmentsBefore) + " → стало " + Display.Num(fragmentsAfter));
+                job.Progress(job.Cancelled ? "Зупинено" : "Готово", 1, 1);
             });
             RefreshFragColumns();
+        }
+
+        /// <summary>Попередження для діалогу, якщо на томі менше 10% вільного місця; інакше порожній рядок.</summary>
+        static string LowFreeSpaceNote(string path, string consequence)
+        {
+            long clusterSize; double freeShare;
+            if (!Storage.ClusterInfo(path, out clusterSize, out freeShare) || freeShare >= 0.1) return "";
+            return "\n\n⚠ Вільно лише " + Display.Pct(freeShare) + " тому — " + consequence + ".";
         }
 
         // ─── Диски ───
@@ -2343,7 +2393,9 @@ namespace DiskUsage
             rootNode = root;
             recycledBytes = 0;
             // Фрагменти рахуємо лише на локальних томах: на мережевих це повільно і зазвичай недоступно
-            fragColumnActive = !root.Name.StartsWith(@"\\") && Native.IsOnFixedVolume(root.Name);
+            // і лише на NTFS: віртуальні томи (Google Drive тощо) видаються за локальні, але розміщення файлів не мають
+            fragColumnActive = !root.Name.StartsWith(@"\\") && Native.IsOnFixedVolume(root.Name) &&
+                               string.Equals(Storage.FileSystemName(root.Name), "NTFS", StringComparison.OrdinalIgnoreCase);
             fragCache.Clear();
             SetScanningUi(false);
             RefreshDriveUsed();
