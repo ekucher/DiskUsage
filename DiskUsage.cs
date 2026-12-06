@@ -711,6 +711,17 @@ namespace DiskUsage
             return node;
         }
 
+        /// <summary>Спить задану кількість мс, перевіряючи Cancel кожні 50 мс. false — скасовано.</summary>
+        bool SleepUnlessCancelled(int ms)
+        {
+            for (int waited = 0; waited < ms; waited += 50)
+            {
+                if (Cancel) return false;
+                Thread.Sleep(Math.Min(50, ms - waited));
+            }
+            return !Cancel;
+        }
+
         bool FirstSighting(long fileId)
         {
             // 0 — ФС не дає FileId; FILE_INVALID_FILE_ID — 128-бітний ID ReFS/Dev Drive не вміщується в 64 біти.
@@ -741,7 +752,7 @@ namespace DiskUsage
             for (int attempt = 0; remote && depth > 0 && attempt < NetworkRetries && Native.IsTransientNetworkError(err) && !Cancel; attempt++)
             {
                 Interlocked.Increment(ref NetworkRetriesDone);
-                Thread.Sleep(300 << (attempt * 2));   // 300 мс, 1,2 с
+                if (!SleepUnlessCancelled(300 << (attempt * 2))) break;   // 300 мс, 1,2 с; Стоп перериває очікування
                 entries.Clear();
                 err = Native.ReadDirectory(path, entries);
             }
@@ -1383,11 +1394,40 @@ namespace DiskUsage
         public static IEnumerable<DriveInfo> Ready()
         {
             foreach (var d in DriveInfo.GetDrives())
+                if (IsReadyFast(d)) yield return d;
+        }
+
+        /// <summary>Мережеві диски, які зараз не готові (відключені або сервер мовчить). Для вкладки «Диски».</summary>
+        public static IEnumerable<DriveInfo> NotReadyNetwork()
+        {
+            foreach (var d in DriveInfo.GetDrives())
+                if (d.DriveType == DriveType.Network && !IsReadyFast(d)) yield return d;
+        }
+
+        const int NetworkReadyTimeoutMs = 2000, NetworkReadyCacheMs = 10000;
+        static readonly Dictionary<string, KeyValuePair<long, bool>> readyCache = new Dictionary<string, KeyValuePair<long, bool>>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>IsReady без зависання: для мережевого диска запит іде у фоні й чекає не більше 2 с (сервер, що замовк
+        /// під час сеансу, інакше блокує вікно на десятки секунд). Відповідь «не готовий» запам'ятовується на 10 с,
+        /// щоб два проходи по списку дисків не чекали двічі (готовий диск кеш не потребує — запит швидкий).</summary>
+        public static bool IsReadyFast(DriveInfo d)
+        {
+            if (d.DriveType != DriveType.Network)
             {
-                bool ready;
-                try { ready = d.IsReady; } catch { ready = false; }
-                if (ready) yield return d;
+                try { return d.IsReady; } catch { return false; }
             }
+            string key = d.Name;
+            long now = Environment.TickCount;
+            lock (readyCache)
+            {
+                KeyValuePair<long, bool> hit;
+                if (readyCache.TryGetValue(key, out hit) && now - hit.Key < NetworkReadyCacheMs) return false;
+            }
+            bool ready = false;
+            var probe = System.Threading.Tasks.Task.Factory.StartNew(() => { try { return d.IsReady; } catch { return false; } });
+            try { ready = probe.Wait(NetworkReadyTimeoutMs) && probe.Result; } catch { ready = false; }
+            lock (readyCache) { if (ready) readyCache.Remove(key); else readyCache[key] = new KeyValuePair<long, bool>(now, false); }
+            return ready;
         }
 
         public static long Used(DriveInfo d) { return d.TotalSize - d.TotalFreeSpace; }

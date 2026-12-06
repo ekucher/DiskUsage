@@ -167,14 +167,8 @@ namespace DiskUsage
         /// без цього вони взагалі не видно. Показуються сірими; сканування такого диска дасть зрозумілу помилку.</summary>
         void AddDisconnectedNetworkDrives()
         {
-            DriveInfo[] all;
-            try { all = DriveInfo.GetDrives(); } catch { return; }
-            foreach (var d in all)
+            foreach (var d in Drives.NotReadyNetwork())
             {
-                if (d.DriveType != DriveType.Network) continue;
-                bool ready;
-                try { ready = d.IsReady; } catch { ready = false; }
-                if (ready) continue;
                 string root = d.RootDirectory.FullName;
                 var it = new ListViewItem(root) { Tag = d, ForeColor = Color.Gray };
                 it.SubItems.Add("");
@@ -203,9 +197,11 @@ namespace DiskUsage
             }
             if (targets.Count == 0) return;
             foreach (var t in targets) if (t.Key.SubItems[DrvColStatus].Text != NotConnectedText) t.Key.SubItems[DrvColStatus].Text = "Перевірка…";
-            var thread = new Thread(() =>
+            // Кожен сервер пінгується окремо: один мовчазний NAS не затримує відповіді решти
+            foreach (var target in targets)
             {
-                foreach (var t in targets)
+                var t = target;
+                ThreadPool.QueueUserWorkItem(_ =>
                 {
                     long ms = NetworkPaths.PingMs(t.Value);
                     var item = t.Key;
@@ -221,10 +217,9 @@ namespace DiskUsage
                             drivesList.Invalidate();
                         });
                     }
-                    catch { return; }
-                }
-            }) { IsBackground = true };
-            thread.Start();
+                    catch (InvalidOperationException) { }   // вікно закрито, поки йшов ping
+                });
+            }
         }
     }
 }
