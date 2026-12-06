@@ -47,6 +47,24 @@ namespace DiskUsage
             Dark = false
         };
 
+        /// <summary>Режим високої контрастності Windows: усі кольори системні.</summary>
+        public static readonly Palette HighContrast = new Palette
+        {
+            Window = SystemColors.Window, WindowText = SystemColors.WindowText,
+            Surface = SystemColors.Control, SurfaceText = SystemColors.ControlText,
+            Band = SystemColors.Control,
+            Border = SystemColors.ControlDark, Muted = SystemColors.GrayText,
+            Accent = SystemColors.Highlight,
+            Selection = SystemColors.Highlight, SelectionText = SystemColors.HighlightText,
+            Track = SystemColors.ControlLight,
+            Error = SystemColors.WindowText, Warning = SystemColors.WindowText, Good = SystemColors.WindowText,
+            BarWarn = SystemColors.Highlight, BarFull = SystemColors.Highlight,
+            MapBack = SystemColors.Window, MapText = SystemColors.WindowText,
+            HeaderBack = SystemColors.Control, HeaderText = SystemColors.ControlText,
+            Hover = SystemColors.ControlLight,
+            Dark = false
+        };
+
         public static readonly Palette DarkTheme = new Palette
         {
             Window = Color.FromArgb(30, 31, 35), WindowText = Color.FromArgb(228, 230, 235),
@@ -84,6 +102,21 @@ namespace DiskUsage
         static readonly List<KeyValuePair<Component, ThemeRole>> roles = new List<KeyValuePair<Component, ThemeRole>>();
 
         static readonly List<KeyValuePair<Control, BackRole>> backs = new List<KeyValuePair<Control, BackRole>>();
+
+        /// <summary>Прибирає елементи закритих вікон, щоб списки не росли й не фарбувались знищені елементи.</summary>
+        static void Prune()
+        {
+            roles.RemoveAll(kv => IsGone(kv.Key));
+            backs.RemoveAll(kv => kv.Key.IsDisposed);
+        }
+
+        static bool IsGone(Component c)
+        {
+            var ctl = c as Control;
+            if (ctl != null) return ctl.IsDisposed;
+            var ti = c as ToolStripItem;
+            return ti != null && ti.IsDisposed;
+        }
 
         public static bool HasRole(Component c) { return roles.Exists(kv => kv.Key == c); }
         public static bool HasBack(Control c) { return backs.Exists(kv => kv.Key == c); }
@@ -151,8 +184,9 @@ namespace DiskUsage
         {
             Mode = mode;
             bool dark = !HighContrast && (mode == ThemeMode.Dark || (mode == ThemeMode.System && SystemIsDark()));
-            P = dark ? Palette.DarkTheme : Palette.Light;
+            P = HighContrast ? Palette.HighContrast : dark ? Palette.DarkTheme : Palette.Light;
             SetAppMode(dark);
+            Prune();
             foreach (var kv in roles) SetFore(kv.Key, Of(kv.Value));
             foreach (var kv in backs) kv.Key.BackColor = Of(kv.Value);
             var h = Changed;
@@ -181,28 +215,44 @@ namespace DiskUsage
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         delegate bool AllowDarkForWindow(IntPtr hwnd, bool allow);
 
-        static void AllowDark(IntPtr hwnd, bool allow)
+        // uxtheme.dll уже завантажена процесом; дескриптор і делегати беремо один раз
+        static IntPtr uxtheme;
+        static AllowDarkForWindow allowDarkForWindow;
+        static PreferredAppMode preferredAppMode;
+        static FlushMenus flushMenus;
+        static bool uxResolved;
+
+        static void ResolveUx()
         {
+            if (uxResolved) return;
+            uxResolved = true;
             try
             {
-                IntPtr f = GetProcAddress(LoadLibrary("uxtheme.dll"), (IntPtr)133);
-                if (f != IntPtr.Zero) ((AllowDarkForWindow)Marshal.GetDelegateForFunctionPointer(f, typeof(AllowDarkForWindow)))(hwnd, allow);
+                uxtheme = LoadLibrary("uxtheme.dll");
+                if (uxtheme == IntPtr.Zero) return;
+                IntPtr a = GetProcAddress(uxtheme, (IntPtr)133), m = GetProcAddress(uxtheme, (IntPtr)135), f = GetProcAddress(uxtheme, (IntPtr)136);
+                if (a != IntPtr.Zero) allowDarkForWindow = (AllowDarkForWindow)Marshal.GetDelegateForFunctionPointer(a, typeof(AllowDarkForWindow));
+                if (m != IntPtr.Zero) preferredAppMode = (PreferredAppMode)Marshal.GetDelegateForFunctionPointer(m, typeof(PreferredAppMode));
+                if (f != IntPtr.Zero) flushMenus = (FlushMenus)Marshal.GetDelegateForFunctionPointer(f, typeof(FlushMenus));
             }
-            catch (Exception ex) { if (!(ex is DllNotFoundException || ex is EntryPointNotFoundException || ex is MarshalDirectiveException || ex is AccessViolationException)) throw; }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            catch (MarshalDirectiveException) { }
+        }
+
+        static void AllowDark(IntPtr hwnd, bool allow)
+        {
+            ResolveUx();
+            if (allowDarkForWindow != null) allowDarkForWindow(hwnd, allow);
         }
 
         /// <summary>Недокументований, але стабільний виклик uxtheme (ординали 135, 136): темні смуги прокрутки й меню.
         /// Якщо його немає — просто нічого не відбувається, програма лишається працездатною.</summary>
         static void SetAppMode(bool dark)
         {
-            try
-            {
-                IntPtr ux = LoadLibrary("uxtheme.dll");
-                IntPtr set = GetProcAddress(ux, (IntPtr)135), flush = GetProcAddress(ux, (IntPtr)136);
-                if (set != IntPtr.Zero) ((PreferredAppMode)Marshal.GetDelegateForFunctionPointer(set, typeof(PreferredAppMode)))(dark ? 2 : 3);
-                if (flush != IntPtr.Zero) ((FlushMenus)Marshal.GetDelegateForFunctionPointer(flush, typeof(FlushMenus)))();
-            }
-            catch (Exception ex) { if (!(ex is DllNotFoundException || ex is EntryPointNotFoundException || ex is MarshalDirectiveException || ex is AccessViolationException)) throw; }
+            ResolveUx();
+            if (preferredAppMode != null) preferredAppMode(dark ? 2 : 3);
+            if (flushMenus != null) flushMenus();
         }
 
         const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19;

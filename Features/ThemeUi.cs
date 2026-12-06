@@ -99,9 +99,9 @@ namespace DiskUsage
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = e.Item.Enabled
-                ? (e.Item.ForeColor == SystemColors.ControlText || e.Item.ForeColor == SystemColors.MenuText || e.Item.ForeColor.IsEmpty ? Theme.P.SurfaceText : e.Item.ForeColor)
-                : Theme.P.Muted;
+            // Явно задані кольори (ролі) лишаємо; типовий колір панелі беремо з теми
+            bool themed = Theme.HasRole(e.Item);
+            e.TextColor = !e.Item.Enabled ? Theme.P.Muted : themed ? e.Item.ForeColor : Theme.P.SurfaceText;
             base.OnRenderItemText(e);
         }
 
@@ -279,7 +279,7 @@ namespace DiskUsage
     {
         // Коди гліфів Segoe Fluent Icons / Segoe MDL2 Assets
         public const string Search = "", Refresh = "", Stop = "", Up = "", Export = "",
-                            Shield = "", Folder = "", Globe = "", ThemeGlyph = "";
+                            Shield = "", Clear = "", ThemeGlyph = "";
 
         public static int Px = 16;   // розмір значка в пікселях (з урахуванням масштабу), задає головне вікно
 

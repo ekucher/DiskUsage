@@ -948,9 +948,9 @@ namespace DiskUsage
         bool fillQueued;
         void QueueFill()
         {
-            if (fillQueued || !IsHandleCreated) return;
+            if (fillQueued || !IsHandleCreated || IsDisposed) return;
             fillQueued = true;
-            BeginInvoke((MethodInvoker)(() => { fillQueued = false; FillLastColumn(); }));
+            BeginInvoke((MethodInvoker)(() => { fillQueued = false; if (!IsDisposed) FillLastColumn(); }));
         }
 
         protected override void OnResize(EventArgs e) { base.OnResize(e); QueueFill(); }
@@ -2223,7 +2223,12 @@ namespace DiskUsage
             LoadDrives();
             ThemeApply.Attach(this);
             Theme.Changed += OnThemeChanged;
-            FormClosed += (s, e) => Theme.Changed -= OnThemeChanged;
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
+            FormClosed += (s, e) =>
+            {
+                Theme.Changed -= OnThemeChanged;
+                Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
+            };
 
             timer = new System.Windows.Forms.Timer { Interval = 250 };
             timer.Tick += (s, e) => UpdateProgress();
@@ -2235,7 +2240,8 @@ namespace DiskUsage
                 if (int.TryParse(AppSettings.GetString(TabKey, "0"), out tab) && tab >= 0 && tab < tabs.TabCount) tabs.SelectedIndex = tab;
                 if (!string.IsNullOrEmpty(this.startPath)) StartScan(this.startPath);
             };
-            FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; CancelBackgroundTools(); SaveWindowPlacement(); };
+            FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; CancelBackgroundTools(); };
+            FormClosed += (s, e) => SaveWindowPlacement();
         }
 
         const string BoundsKey = "Window", MaximizedKey = "Maximized", TabKey = "Tab";
@@ -2245,11 +2251,10 @@ namespace DiskUsage
         void RestoreWindowPlacement()
         {
             var work = Screen.PrimaryScreen.WorkingArea;
-            var size = new Size(Math.Min(Dpi(1280), work.Width * 8 / 10 > Dpi(1280) ? Dpi(1280) : work.Width * 8 / 10),
-                                Math.Min(Dpi(800), work.Height * 8 / 10 > Dpi(800) ? Dpi(800) : work.Height * 8 / 10));
-            if (work.Width >= Dpi(1280) && work.Height >= Dpi(800)) size = new Size(Dpi(1280), Dpi(800));
-            Size = size;
+            bool fits = work.Width >= Dpi(1280) && work.Height >= Dpi(800);
+            Size = fits ? new Size(Dpi(1280), Dpi(800)) : new Size(work.Width * 8 / 10, work.Height * 8 / 10);
             StartPosition = FormStartPosition.CenterScreen;
+            if (AppSettings.GetBool(MaximizedKey, false)) WindowState = FormWindowState.Maximized;   // не залежить від перевірки меж
             string[] p = AppSettings.GetString(BoundsKey, "").Split(',');
             int x, y, w, h;
             if (p.Length != 4 || !int.TryParse(p[0], out x) || !int.TryParse(p[1], out y) || !int.TryParse(p[2], out w) || !int.TryParse(p[3], out h)) return;
@@ -2259,8 +2264,10 @@ namespace DiskUsage
             var title = new Rectangle(r.X, r.Y, r.Width, 40);
             if (!Screen.AllScreens.Any(sc => sc.WorkingArea.IntersectsWith(title))) return;
             StartPosition = FormStartPosition.Manual;
+            // Розмір не більший за екран, на якому вікно опиниться
+            var scr = Screen.FromRectangle(r).WorkingArea;
+            r.Width = Math.Min(r.Width, scr.Width); r.Height = Math.Min(r.Height, scr.Height);
             Bounds = r;
-            if (AppSettings.GetBool(MaximizedKey, false)) WindowState = FormWindowState.Maximized;
         }
 
         void SaveWindowPlacement()
@@ -2306,9 +2313,18 @@ namespace DiskUsage
         /// <summary>Для перевірочного стенду: вмикає тему за назвою без запису в налаштування.</summary>
         void ApplyThemeForTest(string name) { Theme.SetMode(ParseThemeMode(name)); }
 
+        /// <summary>Тема Windows або висока контрастність змінились: «Як у Windows» і режим контрастності оновлюються наживо.</summary>
+        void OnSystemPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+        {
+            if (e.Category != Microsoft.Win32.UserPreferenceCategory.General && e.Category != Microsoft.Win32.UserPreferenceCategory.Color) return;
+            if (IsDisposed || !IsHandleCreated) return;
+            BeginInvoke((MethodInvoker)(() => { if (Theme.Mode == ThemeMode.System || Theme.HighContrast != (Theme.P == Palette.HighContrast)) Theme.SetMode(Theme.Mode); }));
+        }
+
         void OnThemeChanged()
         {
             if (IsDisposed) return;
+            if (InvokeRequired) { BeginInvoke((MethodInvoker)OnThemeChanged); return; }
             foreach (var lv in new[] { folderList, filesList, drivesList, snapList, diffList, dupList, cleanList })
                 if (lv != null) lv.Invalidate();
             if (cleanList != null && cleanItems != null) FillCleanupList();
@@ -2661,7 +2677,7 @@ namespace DiskUsage
             filterMinSize.SelectedIndex = 0;
             filterAge.SelectedIndex = 0;
             FillExtFilter();
-            var reset = new ToolStripButton("✕ Скинути") { ToolTipText = "Показати всі файли" };
+            var reset = ThemeIcons.Set(new ToolStripButton("Скинути") { ToolTipText = "Показати всі файли" }, ThemeIcons.Clear);
             reset.Click += (s, e) => ResetFilesFilter();
             filterCount = Theme.Role(new ToolStripLabel { Alignment = ToolStripItemAlignment.Right }, ThemeRole.Muted);
 
