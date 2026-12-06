@@ -1421,21 +1421,64 @@ namespace DiskUsage
             {
                 try { return d.IsReady; } catch { return false; }
             }
-            string key = d.Name;
-            long now = Environment.TickCount;
-            lock (readyCache)
-            {
-                KeyValuePair<long, bool> hit;
-                if (readyCache.TryGetValue(key, out hit) && now - hit.Key < NetworkReadyCacheMs) return false;
-            }
+            if (IsUnresponsive(d.Name)) return false;
             bool ready = false;
             var probe = System.Threading.Tasks.Task.Factory.StartNew(() => { try { return d.IsReady; } catch { return false; } });
             try { ready = probe.Wait(NetworkReadyTimeoutMs) && probe.Result; } catch { ready = false; }
-            lock (readyCache) { if (ready) readyCache.Remove(key); else readyCache[key] = new KeyValuePair<long, bool>(now, false); }
+            if (ready) ForgetUnresponsive(d.Name); else MarkUnresponsive(d.Name);
             return ready;
         }
 
-        public static long Used(DriveInfo d) { return d.TotalSize - d.TotalFreeSpace; }
+        static bool IsUnresponsive(string key)
+        {
+            lock (readyCache)
+            {
+                KeyValuePair<long, bool> hit;
+                return readyCache.TryGetValue(key, out hit) && Environment.TickCount - hit.Key < NetworkReadyCacheMs;
+            }
+        }
+
+        static void MarkUnresponsive(string key) { lock (readyCache) readyCache[key] = new KeyValuePair<long, bool>(Environment.TickCount, false); }
+        static void ForgetUnresponsive(string key) { lock (readyCache) readyCache.Remove(key); }
+
+        /// <summary>Властивості диска, прочитані безпечно (див. ReadFacts).</summary>
+        public sealed class DriveFacts
+        {
+            public bool Ok;                       // false — диск не відповів вчасно або властивості недоступні
+            public string Label = "", Format = "";
+            public long Total, Free;
+            public Icon Icon;                     // лише коли просили; для мережевих дисків теж читається у фоні
+            public long Used { get { return Total - Free; } }
+            public double Fill { get { return Ok && Total > 0 ? (double)Used / Total : 0; } }
+        }
+
+        /// <summary>Мітка, ФС, обсяг, вільне місце (і значок) диска. Для мережевого диска читається у фоні й чекає не більше 2 с:
+        /// кожне з цих звернень іде на сервер, а сервер, що замовк, блокує його на ~20 с — разом із вікном, якщо це UI-потік.
+        /// Для диска, що не відповів, Ok = false, і наступні 10 с його не питають знову. Для решти дисків читає одразу.</summary>
+        public static DriveFacts ReadFacts(DriveInfo d, bool withIcon)
+        {
+            if (d.DriveType != DriveType.Network) return ReadFactsNow(d, withIcon);
+            if (IsUnresponsive(d.Name)) return new DriveFacts();
+            DriveFacts f = null;
+            var task = System.Threading.Tasks.Task.Factory.StartNew(() => ReadFactsNow(d, withIcon));
+            try { if (task.Wait(NetworkReadyTimeoutMs)) f = task.Result; } catch { f = null; }
+            if (f == null || !f.Ok) { MarkUnresponsive(d.Name); return new DriveFacts(); }
+            return f;
+        }
+
+        static DriveFacts ReadFactsNow(DriveInfo d, bool withIcon)
+        {
+            var f = new DriveFacts();
+            try
+            {
+                f.Label = d.VolumeLabel; f.Format = d.DriveFormat; f.Total = d.TotalSize; f.Free = d.TotalFreeSpace;
+                if (withIcon) f.Icon = Native.GetIcon(d.Name, 0, Native.SHGFI_SMALLICON);
+                f.Ok = true;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return f;
+        }
 
         public static string TypeName(DriveType t)
         {
@@ -2078,6 +2121,8 @@ namespace DiskUsage
         ContextMenuStrip drivesCtx;
         ToolStripMenuItem miDriveScan, miDriveAnalyze, miDriveOptimize, miDriveHealth;
         readonly Dictionary<string, MediaInfo> driveMedia = new Dictionary<string, MediaInfo>(StringComparer.OrdinalIgnoreCase);
+        // Обсяг/вільне місце дисків, прочитані в LoadDrives: малювання списку бере звідси й не питає систему про диск
+        readonly Dictionary<string, Drives.DriveFacts> driveFacts = new Dictionary<string, Drives.DriveFacts>(StringComparer.OrdinalIgnoreCase);
         // Кількість фрагментів рахується ліниво — лише для рядків, які видно, і лише на локальних томах
         readonly Dictionary<Node, int?> fragCache = new Dictionary<Node, int?>();
         bool fragColumnActive;
@@ -2304,9 +2349,11 @@ namespace DiskUsage
             var fillColumn = drivesList.Columns.Add("Заповнення", Dpi(180));
             SetupShareBar(drivesList, fillColumn.Index, it =>
             {
+                // Лише готове число з LoadDrives: ця функція викликається при кожному перемальовуванні, а читання
+                // розміру диска на UI-потоці для мережевого диска може заблокувати вікно на десятки секунд
                 var d = it.Tag as DriveInfo;
-                if (d == null) return 0;
-                try { return d.TotalSize > 0 ? (double)Drives.Used(d) / d.TotalSize : 0; } catch { return 0; }
+                Drives.DriveFacts f;
+                return d != null && driveFacts.TryGetValue(d.Name, out f) ? f.Fill : 0;
             }, f => f >= 0.9 ? Color.FromArgb(218, 59, 1) : f >= 0.75 ? Color.FromArgb(234, 157, 0) : Color.FromArgb(38, 120, 220));
             drivesList.Columns.Add("Стан", Dpi(110));
             drivesList.Columns.Add("Темп.", Dpi(55), HorizontalAlignment.Right);
@@ -2916,17 +2963,22 @@ namespace DiskUsage
                 try
                 {
                     string root = d.RootDirectory.FullName;
-                    int ic = iconIndex.ContainsKey(root) ? iconIndex[root] : AddIcon(root, Native.GetIcon(root, 0, Native.SHGFI_SMALLICON));
+                    // Мережеві диски читаються з таймаутом: сервер, що замовк, інакше «вішає» вікно (див. Drives.ReadFacts)
+                    bool haveIcon = iconIndex.ContainsKey(root);
+                    var facts = Drives.ReadFacts(d, !haveIcon);
+                    driveFacts[d.Name] = facts;
+                    if (!facts.Ok) continue;   // не відповів: рядок додасть AddDisconnectedNetworkDrives
+                    int ic = haveIcon ? iconIndex[root] : AddIcon(root, facts.Icon);
                     var it = new ListViewItem(root, ic) { Tag = d };
-                    it.SubItems.Add(d.VolumeLabel);
-                    it.SubItems.Add(Drives.TypeName(d.DriveType) + " / " + d.DriveFormat);
+                    it.SubItems.Add(facts.Label);
+                    it.SubItems.Add(Drives.TypeName(d.DriveType) + " / " + facts.Format);
                     // Тип носія питаємо лише в локальних дисків: мережеві не відповідають, а запит до них може зависнути
                     var media = d.DriveType == DriveType.Network || d.DriveType == DriveType.CDRom ? new MediaInfo() : Storage.QueryMedia(root);
                     driveMedia[root] = media;
                     it.SubItems.Add(d.DriveType == DriveType.Network ? "NAS / мережа" : media.Label);
-                    it.SubItems.Add(Display.Size(d.TotalSize));
-                    it.SubItems.Add(Display.Size(Drives.Used(d)));
-                    it.SubItems.Add(Display.Size(d.TotalFreeSpace));
+                    it.SubItems.Add(Display.Size(facts.Total));
+                    it.SubItems.Add(Display.Size(facts.Used));
+                    it.SubItems.Add(Display.Size(facts.Free));
                     it.SubItems.Add("");
                     it.SubItems.Add(""); it.SubItems.Add(""); it.SubItems.Add("");   // стан, температура, знос — заповнюються асинхронно
                     it.SubItems.Add(d.DriveType == DriveType.Network ? (NetworkPaths.MappedUnc(root) ?? "") : media.Model);
@@ -2949,8 +3001,10 @@ namespace DiskUsage
                 try
                 {
                     string root = d.RootDirectory.FullName;
-                    string text = root + "  " + (string.IsNullOrEmpty(d.VolumeLabel) ? "" : d.VolumeLabel + "  ") +
-                                  "— вільно " + Display.Size(d.TotalFreeSpace) + " з " + Display.Size(d.TotalSize);
+                    var facts = Drives.ReadFacts(d, false);
+                    if (!facts.Ok) continue;
+                    string text = root + "  " + (string.IsNullOrEmpty(facts.Label) ? "" : facts.Label + "  ") +
+                                  "— вільно " + Display.Size(facts.Free) + " з " + Display.Size(facts.Total);
                     var mi = new ToolStripMenuItem(text);
                     mi.Click += (s, e) => StartScan(root);
                     btnDrive.DropDownItems.Add(mi);
@@ -3082,7 +3136,7 @@ namespace DiskUsage
             recycledBytes = 0;
             // Фрагменти рахуємо лише на локальних томах: на мережевих це повільно і зазвичай недоступно
             // і лише на NTFS: віртуальні томи (Google Drive тощо) видаються за локальні, але розміщення файлів не мають
-            fragColumnActive = !root.Name.StartsWith(@"\\") && Native.IsOnFixedVolume(root.Name) &&
+            fragColumnActive = !Native.IsRemotePath(root.Name) && Native.IsOnFixedVolume(root.Name) &&
                                string.Equals(Storage.FileSystemName(root.Name), "NTFS", StringComparison.OrdinalIgnoreCase);
             fragCache.Clear();
             SetScanningUi(false);
@@ -3131,7 +3185,12 @@ namespace DiskUsage
         {
             driveUsed = -1;
             if (rootNode == null || rootNode.Name.Length > 3) return; // лише коли скануємо цілий диск
-            try { driveUsed = Drives.Used(new DriveInfo(rootNode.Name)); } catch { }
+            try
+            {
+                var facts = Drives.ReadFacts(new DriveInfo(rootNode.Name), false);   // мережевий диск — з таймаутом
+                if (facts.Ok) driveUsed = facts.Used;
+            }
+            catch (ArgumentException) { }
         }
 
         void FillExtList(Scanner sc)
