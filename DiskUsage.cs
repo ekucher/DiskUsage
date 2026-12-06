@@ -2820,8 +2820,7 @@ namespace DiskUsage
         {
             if (n == null || n.IsGroup || scanning) return;
             string path = n.FullPath;
-            string nasNote = NetworkReadOnlyNote(path);
-            if (nasNote != null) { MessageBox.Show(this, nasNote, "Дефрагментацію вимкнено", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (BlockOnNetwork(path, "Дефрагментацію вимкнено")) return;
             string fs = Storage.FileSystemName(path);
             if (!string.Equals(fs, "NTFS", StringComparison.OrdinalIgnoreCase))
             {
@@ -3000,8 +2999,7 @@ namespace DiskUsage
                 try
                 {
                     if (remotePath && !Directory.Exists(path))
-                        throw new IOException("Мережевий шлях недоступний (сервер вимкнено, шлях невірний або немає доступу):\n" + path +
-                                              "\n\nЯкщо потрібен логін, підключіться до шару через Провідник — Windows запам'ятає облікові дані.");
+                        throw new IOException(NetworkPaths.DescribeOpenFailure(path));
                     root = ScanTree(sc, path);
                 }
                 catch (Exception ex) { err = ex; }
@@ -3360,8 +3358,7 @@ namespace DiskUsage
             if (n == null || n.IsGroup || n.Parent == null || scanning) return;
             string path = n.FullPath;
             if (!ShellCanHandle(path)) return;
-            string nasNote = NetworkReadOnlyNote(path);
-            if (nasNote != null) { MessageBox.Show(this, nasNote, "Видалення вимкнено", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (BlockOnNetwork(path, "Видалення вимкнено")) return;
 
             bool recyclable = Drives.HasRecycleBin(path);
             string what = path + "\n\nНа диску: " + Display.Size(n.Size) + (n.IsDir ? "\nФайлів: " + Display.Num(n.Files) : "");
@@ -3520,8 +3517,7 @@ namespace DiskUsage
             if (n == null || n.IsGroup || n.Parent == null || scanning) return;
             string path = n.FullPath;
             if (!ShellCanHandle(path)) return;
-            string nasNote = NetworkReadOnlyNote(path);
-            if (nasNote != null) { MessageBox.Show(this, nasNote, "Переміщення вимкнено", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+            if (BlockOnNetwork(path, "Переміщення вимкнено")) return;
 
             string target;
             using (var dlg = new FolderBrowserDialog { Description = "Куди перемістити «" + n.Name + "» (" + Display.Size(n.Size) + ")? Оберіть папку на іншому диску.",

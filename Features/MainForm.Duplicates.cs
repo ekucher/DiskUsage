@@ -337,8 +337,7 @@ namespace DiskUsage
             var onNas = files.FirstOrDefault(f => Native.IsRemotePath(f.Path));
             if (onNas != null)
             {
-                MessageBox.Show(this, NetworkReadOnlyNote(onNas.Path) + "\n\nФайл на шарі:\n" + onNas.Path, "Видалення вимкнено",
-                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+                BlockOnNetwork(onNas.Path, "Видалення вимкнено");
                 return;
             }
 

@@ -39,7 +39,7 @@ namespace DiskUsage
         {
             if (string.IsNullOrEmpty(path)) return "";
             string p = path.TrimEnd('\\', '/');
-            if (p.Length >= 2 && p[1] == ':' && Native.IsRemotePath(p.Length == 2 ? p + "\\" : p))
+            if (IsDriveLetterOnNetwork(p))
             {
                 string unc = MappedUnc(p);
                 if (unc != null) p = unc.TrimEnd('\\') + p.Substring(2);
@@ -73,6 +73,35 @@ namespace DiskUsage
             catch { return -1; }
         }
 
+        /// <summary>«Y:» або «Y:\папка» на відображеному мережевому диску.</summary>
+        static bool IsDriveLetterOnNetwork(string p)
+        {
+            return p.Length >= 2 && p[1] == ':' && Native.IsRemotePath(p.Length == 2 ? p + "\\" : p);
+        }
+
+        /// <summary>Пояснює, чому шлях не відкрився: доступ заборонено (потрібен логін) чи сервер/шар недоступні.
+        /// Причину дає справжній код Win32 від спроби відкрити шар, а не припущення.</summary>
+        public static string DescribeOpenFailure(string path)
+        {
+            int err = Native.ReadDirectory(path.EndsWith("\\") ? path : path + "\\", new List<DirEntry>());
+            string hint = "\n\nПідключіться до шару через Провідник (за потреби введіть логін): Windows запам'ятає облікові дані, і програма їх підхопить.";
+            switch (err)
+            {
+                case Native.ERROR_ACCESS_DENIED:
+                case 1326:   // ERROR_LOGON_FAILURE: невірний логін чи пароль
+                case 1219:   // ERROR_SESSION_CREDENTIAL_CONFLICT: з цим сервером уже відкрито сеанс під іншим обліковим записом
+                    return "Доступ заборонено (код " + err + "):\n" + path + hint;
+                case Native.ERROR_FILE_NOT_FOUND:
+                case Native.ERROR_PATH_NOT_FOUND:
+                    return "Сервер відповів, але такого шляху на ньому немає (код " + err + "):\n" + path;
+                case 0:
+                    return "Шлях відкрився, але перевірка наявності не пройшла (можливо, сервер відповів із запізненням). Спробуйте ще раз:\n" + path;
+                default:
+                    return "Мережевий шлях недоступний (код " + err + "): сервер вимкнено, шлях невірний або немає мережі:\n" + path + hint;
+            }
+        }
+
+        /// <summary>Останні введені мережеві шляхи (найновіші першими); порожній список, якщо файлу немає.</summary>
         public static List<string> LoadHistory()
         {
             try
@@ -85,6 +114,7 @@ namespace DiskUsage
             return new List<string>();
         }
 
+        /// <summary>Додає шлях на початок історії (без дублікатів, не більше 12 записів).</summary>
         public static void AddToHistory(string path)
         {
             try
@@ -129,7 +159,8 @@ namespace DiskUsage
                 while (f.ShowDialog(owner) == DialogResult.OK)
                 {
                     string p = box.Text.Trim().Trim('"');
-                    if (p.StartsWith(@"\\") && p.TrimStart('\\').Contains("\\") || (p.Length >= 2 && p[1] == ':' && Native.IsRemotePath(p.Length == 2 ? p + "\\" : p)))
+                    bool isUnc = p.StartsWith(@"\\") && p.TrimStart('\\').Contains("\\");
+                    if (isUnc || IsDriveLetterOnNetwork(p))
                         return p;
                     MessageBox.Show(f, "Вкажіть шлях у вигляді \\\\сервер\\шар (або літеру відображеного мережевого диска).",
                                     "Мережевий шлях", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -141,8 +172,8 @@ namespace DiskUsage
 
     sealed partial class MainForm
     {
-        const int DrvColStatus = DrvColHealth;
         const string NotConnectedText = "Не підключено";
+        const string DisconnectedKey = "disconnected";   // ListViewItem.Name відключеного мережевого диска
         int pingGeneration;
 
         void ChooseNetworkPath()
@@ -152,6 +183,15 @@ namespace DiskUsage
             if (p == null) return;
             NetworkPaths.AddToHistory(p);
             StartScan(p);
+        }
+
+        /// <summary>Якщо шлях на мережевому шарі, показує пояснення і повертає true: виклик має перервати дію.</summary>
+        bool BlockOnNetwork(string path, string title)
+        {
+            string note = NetworkReadOnlyNote(path);
+            if (note == null) return false;
+            MessageBox.Show(this, note, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return true;
         }
 
         /// <summary>Пояснення, чому дію не можна виконати на мережевому шарі (null — шлях локальний).</summary>
@@ -170,7 +210,7 @@ namespace DiskUsage
             foreach (var d in Drives.NotReadyNetwork())
             {
                 string root = d.RootDirectory.FullName;
-                var it = new ListViewItem(root) { Tag = d, ForeColor = Color.Gray };
+                var it = new ListViewItem(root) { Tag = d, ForeColor = Color.Gray, Name = DisconnectedKey };
                 it.SubItems.Add("");
                 it.SubItems.Add("Мережевий / не підключено");
                 it.SubItems.Add("NAS / мережа");
@@ -196,7 +236,7 @@ namespace DiskUsage
                 if (host != null) targets.Add(new KeyValuePair<ListViewItem, string>(it, host));
             }
             if (targets.Count == 0) return;
-            foreach (var t in targets) if (t.Key.SubItems[DrvColStatus].Text != NotConnectedText) t.Key.SubItems[DrvColStatus].Text = "Перевірка…";
+            foreach (var t in targets) if (t.Key.Name != DisconnectedKey) t.Key.SubItems[DrvColHealth].Text = "Перевірка…";
             // Кожен сервер пінгується окремо: один мовчазний NAS не затримує відповіді решти
             foreach (var target in targets)
             {
@@ -210,10 +250,10 @@ namespace DiskUsage
                         BeginInvoke((MethodInvoker)delegate
                         {
                             if (gen != pingGeneration || item.ListView == null) return;
-                            if (item.SubItems[DrvColStatus].Text == NotConnectedText)
-                                item.ToolTipText = "Диск відображено, але зараз не підключено. Сервер " + (ms >= 0 ? "відповідає (" + ms + " мс): відкрийте шар у Провіднику, щоб відновити з'єднання." : "не відповідає на ping: перевірте, чи ввімкнено NAS.");
+                            if (item.Name == DisconnectedKey)
+                                item.ToolTipText = "Диск відображено, але зараз не підключено. Сервер " + (ms >= 0 ? "відповідає (" + ms + " мс): відкрийте шар у Провіднику, щоб відновити з'єднання." : "не відповідає на ping: перевірте, чи ввімкнено NAS (ping міг бути заборонений — тоді спробуйте відкрити шар).");
                             else
-                                item.SubItems[DrvColStatus].Text = ms >= 0 ? "Доступний, " + ms + " мс" : "Не відповідає на ping";
+                                item.SubItems[DrvColHealth].Text = ms >= 0 ? "Доступний, " + ms + " мс" : "Недоступний (немає ping)";
                             drivesList.Invalidate();
                         });
                     }

@@ -87,6 +87,7 @@ namespace DiskUsage
             foreach (ListViewItem it in drivesList.Items)
             {
                 var d = it.Tag as DriveInfo;
+                if (d != null && d.DriveType == DriveType.Network) continue;   // колонку «Стан» мережевих дисків веде StartNetworkPings
                 if (!HealthQueryable(d)) { SetHealthCells(it, null); continue; }
                 string root = d.RootDirectory.FullName;
                 List<HealthInfo> list;
