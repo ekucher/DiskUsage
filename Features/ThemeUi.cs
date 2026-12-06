@@ -149,12 +149,137 @@ namespace DiskUsage
         }
     }
 
+    /// <summary>Вкладки, що малюються самі: плоскі, з акцентною лінією під активною, у кольорах теми.</summary>
+    sealed class ThemedTabControl : TabControl
+    {
+        public ThemedTabControl()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            using (var b = new SolidBrush(Theme.P.Surface)) g.FillRectangle(b, ClientRectangle);
+            if (TabCount == 0) return;
+            int stripBottom = GetTabRect(0).Bottom;
+            using (var line = new Pen(Theme.P.Border)) g.DrawLine(line, 0, stripBottom, Width, stripBottom);
+            for (int i = 0; i < TabCount; i++)
+            {
+                var r = GetTabRect(i);
+                bool sel = i == SelectedIndex;
+                if (sel) using (var b = new SolidBrush(Theme.P.Window)) g.FillRectangle(b, r.X, r.Y, r.Width, r.Height + 1);
+                TextRenderer.DrawText(g, TabPages[i].Text, Font, r, sel ? Theme.P.WindowText : Theme.P.Muted,
+                                      TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                if (sel) using (var accent = new Pen(Theme.P.Accent, 2)) g.DrawLine(accent, r.X + 4, r.Bottom - 1, r.Right - 4, r.Bottom - 1);
+            }
+        }
+    }
+
+    /// <summary>Обхід елементів керування: виставляє кольори, плоский стиль і темні смуги прокрутки за поточною палітрою.</summary>
+    static class ThemeApply
+    {
+        static readonly List<Form> attached = new List<Form>();
+
+        static ThemeApply() { Theme.Changed += ReapplyAll; }
+
+        /// <summary>Підключає вікно до теми: застосовує зараз, при створенні дескриптора й при кожній зміні теми.</summary>
+        public static void Attach(Form f)
+        {
+            if (attached.Contains(f)) return;
+            attached.Add(f);
+            f.FormClosed += (s, e) => attached.Remove(f);
+            f.HandleCreated += (s, e) => { Theme.StyleTitleBar(f); Apply(f); };
+            Apply(f);
+        }
+
+        static void ReapplyAll()
+        {
+            foreach (var f in attached.ToArray()) { Theme.StyleTitleBar(f); Apply(f); }
+        }
+
+        public static void Apply(Control root)
+        {
+            Walk(root);
+            root.Invalidate(true);
+        }
+
+        static void Walk(Control c)
+        {
+            Style(c);
+            foreach (Control child in c.Controls) Walk(child);
+        }
+
+        static void Style(Control c)
+        {
+            var p = Theme.P;
+            if (c is Form) { c.BackColor = p.Surface; c.ForeColor = p.SurfaceText; return; }
+            if (c is ThemedTabControl) { c.Invalidate(); return; }
+            if (c is TabPage) { var tp = (TabPage)c; tp.UseVisualStyleBackColor = false; if (!Theme.HasBack(c)) tp.BackColor = p.Window; tp.ForeColor = p.WindowText; return; }
+            if (c is ListView || c is TextBox)
+            {
+                if (!Theme.HasBack(c)) c.BackColor = p.Window;
+                c.ForeColor = p.WindowText;
+                Theme.StyleNative(c);
+                return;
+            }
+            if (c is ComboBox)
+            {
+                var cb = (ComboBox)c;
+                cb.BackColor = p.Window; cb.ForeColor = p.WindowText;
+                cb.FlatStyle = p.Dark ? FlatStyle.Flat : FlatStyle.Standard;
+                Theme.StyleNative(c);
+                return;
+            }
+            if (c is Button)
+            {
+                var b = (Button)c;
+                b.FlatStyle = p.Dark ? FlatStyle.Flat : FlatStyle.Standard;
+                b.UseVisualStyleBackColor = !p.Dark;
+                if (p.Dark) { b.BackColor = p.Hover; b.ForeColor = p.SurfaceText; b.FlatAppearance.BorderColor = p.Border; }
+                else { b.BackColor = SystemColors.Control; b.ForeColor = SystemColors.ControlText; }
+                return;
+            }
+            if (c is SplitContainer)
+            {
+                var sc = (SplitContainer)c;
+                sc.BackColor = p.Border;   // розділювач
+                sc.Panel1.BackColor = p.Surface; sc.Panel2.BackColor = p.Surface;
+                return;
+            }
+            if (c is ToolStrip)
+            {
+                c.BackColor = p.Surface; c.ForeColor = p.SurfaceText;
+                foreach (ToolStripItem it in ((ToolStrip)c).Items)
+                {
+                    var host = it as ToolStripControlHost;
+                    if (host == null) continue;
+                    host.BackColor = p.Window; host.ForeColor = p.WindowText;
+                    if (host.Control is TextBox || host.Control is ComboBox) Style(host.Control);
+                }
+                return;
+            }
+            if (c is Treemap) { c.BackColor = p.MapBack; ((Treemap)c).Rebuild(); return; }
+            if (c is Label || c is CheckBox || c is RadioButton || c is GroupBox)
+            {
+                if (!Theme.HasBack(c) && c.BackColor != Color.Transparent) c.BackColor = p.Surface;
+                if (!Theme.HasRole(c)) c.ForeColor = p.SurfaceText;
+                return;
+            }
+            if (c is Panel || c is FlowLayoutPanel || c is TableLayoutPanel || c is UserControl)
+            {
+                if (!Theme.HasBack(c)) c.BackColor = p.Surface;
+                c.ForeColor = p.SurfaceText;
+            }
+        }
+    }
+
     /// <summary>Значки кнопок із системного шрифту значків; перемальовуються при зміні теми.</summary>
     static class ThemeIcons
     {
         // Коди гліфів Segoe Fluent Icons / Segoe MDL2 Assets
         public const string Search = "", Refresh = "", Stop = "", Up = "", Export = "",
-                            Shield = "", Folder = "", Globe = "";
+                            Shield = "", Folder = "", Globe = "", ThemeGlyph = "";
 
         public static int Px = 16;   // розмір значка в пікселях (з урахуванням масштабу), задає головне вікно
 

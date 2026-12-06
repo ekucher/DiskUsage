@@ -43,7 +43,7 @@ namespace DiskUsage
         {
             healthFont = new Font(Font, FontStyle.Bold);
             drivesList.ShowItemToolTips = true;
-            // Обробник SetupShareBar уже відпрацював (DrawDefault = true); для колонки стану малюємо самі
+            // Для інших колонок працює малювання за замовчуванням із BufferedListView; колонку стану малюємо самі
             drivesList.DrawSubItem += (s, e) =>
             {
                 if (e.ColumnIndex != DrvColHealth) return;
@@ -197,6 +197,7 @@ namespace DiskUsage
                 dlg.Padding = new Padding(Dpi(6));
                 healthDialog = dlg; healthDialogText = text; healthDialogRoot = root;
                 text.Select(0, 0);
+                ThemeApply.Attach(dlg);
                 dlg.ShowDialog(this);
                 healthDialog = null; healthDialogText = null;
             }

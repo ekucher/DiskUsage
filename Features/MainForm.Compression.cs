@@ -105,6 +105,7 @@ namespace DiskUsage
             Controls.Add(layout);
             Controls.Add(buttons);
             ClientSize = new Size(w + u * 2, u * 30);
+            ThemeApply.Attach(this);
 
             Shown += (s, e) => Start();
             FormClosing += (s, e) => cancel = true;

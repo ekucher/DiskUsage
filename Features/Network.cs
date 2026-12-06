@@ -178,6 +178,7 @@ namespace DiskUsage
                 var cancel = new Button { Text = "Скасувати", DialogResult = DialogResult.Cancel, Width = (int)(100 * dpiScale), Left = f.ClientSize.Width - (int)(112 * dpiScale), Top = (int)(92 * dpiScale) };
                 f.AcceptButton = ok; f.CancelButton = cancel;
                 f.Controls.AddRange(new Control[] { lbl, box, ok, cancel });
+                ThemeApply.Attach(f);
                 while (f.ShowDialog(owner) == DialogResult.OK)
                 {
                     string p = box.Text.Trim().Trim('"');

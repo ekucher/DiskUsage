@@ -918,6 +918,66 @@ namespace DiskUsage
             HideSelection = false;
             Dock = DockStyle.Fill;
             BorderStyle = BorderStyle.None;
+            // Власне малювання потрібне, щоб шапка колонок була в кольорах теми; рядки малюються системою, якщо їх не перехопили
+            OwnerDraw = true;
+            DrawColumnHeader += DrawHeader;
+            DrawItem += (s, e) => { };
+            DrawSubItem += (s, e) => { e.DrawDefault = true; };
+        }
+
+        int lastMin;
+        bool filling;
+
+        /// <summary>Остання колонка займає залишок ширини, щоб праворуч не лишалось порожньої смуги шапки.</summary>
+        void FillLastColumn()
+        {
+            if (filling || Columns.Count == 0 || !IsHandleCreated) return;
+            filling = true;
+            try
+            {
+                var last = Columns[Columns.Count - 1];
+                if (lastMin == 0) lastMin = Math.Min(last.Width, 80);
+                int others = 0;
+                for (int i = 0; i < Columns.Count - 1; i++) others += Columns[i].Width;
+                int want = Math.Max(lastMin, ClientSize.Width - others);
+                if (last.Width != want) last.Width = want;
+            }
+            finally { filling = false; }
+        }
+
+        bool fillQueued;
+        void QueueFill()
+        {
+            if (fillQueued || !IsHandleCreated) return;
+            fillQueued = true;
+            BeginInvoke((MethodInvoker)(() => { fillQueued = false; FillLastColumn(); }));
+        }
+
+        protected override void OnResize(EventArgs e) { base.OnResize(e); QueueFill(); }
+        protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (Visible) QueueFill(); }
+        protected override void OnClientSizeChanged(EventArgs e) { base.OnClientSizeChanged(e); QueueFill(); }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); QueueFill(); }
+        protected override void OnColumnWidthChanged(ColumnWidthChangedEventArgs e) { base.OnColumnWidthChanged(e); QueueFill(); }
+
+        void DrawHeader(object sender, DrawListViewColumnHeaderEventArgs e)
+        {
+            var p = Theme.P;
+            using (var b = new SolidBrush(p.HeaderBack)) e.Graphics.FillRectangle(b, e.Bounds);
+            if (e.ColumnIndex < 0 || e.Header == null)   // порожня смуга праворуч від останньої колонки
+            {
+                using (var pen = new Pen(p.Border)) e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                return;
+            }
+            using (var pen = new Pen(p.Border))
+            {
+                e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                if (e.ColumnIndex < Columns.Count - 1) e.Graphics.DrawLine(pen, e.Bounds.Right - 1, e.Bounds.Top + 4, e.Bounds.Right - 1, e.Bounds.Bottom - 5);
+            }
+            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            var h = e.Header.TextAlign;
+            flags |= h == HorizontalAlignment.Right ? TextFormatFlags.Right : h == HorizontalAlignment.Center ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left;
+            var r = Rectangle.Inflate(e.Bounds, -6, 0);
+            TextRenderer.DrawText(e.Graphics, e.Header.Text, Font, r, p.HeaderText, flags);
         }
 
         /// <summary>Скидає виділення і змінює кількість рядків віртуального списку.</summary>
@@ -2021,6 +2081,7 @@ namespace DiskUsage
             Controls.Add(status);
             Controls.Add(bottom);
             Padding = new Padding(8);
+            ThemeApply.Attach(this);
 
             FormClosing += (s, e) => { if (running) { RequestCancel(); e.Cancel = true; } };
         }
@@ -2157,9 +2218,13 @@ namespace DiskUsage
 
             Icon = LoadAppIcon();
 
+            Theme.SetMode(ParseThemeMode(AppSettings.GetString(ThemeKey, "system")));
             BuildIcons();
             BuildUi();
             LoadDrives();
+            ThemeApply.Attach(this);
+            Theme.Changed += OnThemeChanged;
+            FormClosed += (s, e) => Theme.Changed -= OnThemeChanged;
 
             timer = new System.Windows.Forms.Timer { Interval = 250 };
             timer.Tick += (s, e) => UpdateProgress();
@@ -2167,6 +2232,50 @@ namespace DiskUsage
             Load += (s, e) => { split.SplitterDistance = (int)(split.Width * 0.58); };   // щоб усі колонки списку були видні
             Shown += (s, e) => { if (!string.IsNullOrEmpty(this.startPath)) StartScan(this.startPath); };
             FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; CancelBackgroundTools(); };
+        }
+
+        const string ThemeKey = "Theme";
+        ToolStripDropDownButton btnTheme;
+
+        static ThemeMode ParseThemeMode(string s)
+        {
+            return string.Equals(s, "dark", StringComparison.OrdinalIgnoreCase) ? ThemeMode.Dark
+                 : string.Equals(s, "light", StringComparison.OrdinalIgnoreCase) ? ThemeMode.Light : ThemeMode.System;
+        }
+
+        ToolStripDropDownButton BuildThemeButton()
+        {
+            btnTheme = new ToolStripDropDownButton("Тема") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "Світла, темна або як у Windows" };
+            ThemeIcons.Set(btnTheme, ThemeIcons.ThemeGlyph);
+            var modes = new[] { Tuple.Create("Як у Windows", ThemeMode.System), Tuple.Create("Світла", ThemeMode.Light), Tuple.Create("Темна", ThemeMode.Dark) };
+            foreach (var m in modes)
+            {
+                var mode = m.Item2;
+                btnTheme.DropDownItems.Add(new ToolStripMenuItem(m.Item1, null, (s, e) => ChooseTheme(mode)) { Tag = mode });
+            }
+            btnTheme.DropDownOpening += (s, e) =>
+            {
+                foreach (ToolStripMenuItem mi in btnTheme.DropDownItems) mi.Checked = (ThemeMode)mi.Tag == Theme.Mode;
+            };
+            return btnTheme;
+        }
+
+        void ChooseTheme(ThemeMode mode)
+        {
+            Theme.SetMode(mode);
+            AppSettings.SetString(ThemeKey, mode == ThemeMode.Dark ? "dark" : mode == ThemeMode.Light ? "light" : "system");
+        }
+
+        /// <summary>Для перевірочного стенду: вмикає тему за назвою без запису в налаштування.</summary>
+        void ApplyThemeForTest(string name) { Theme.SetMode(ParseThemeMode(name)); }
+
+        void OnThemeChanged()
+        {
+            if (IsDisposed) return;
+            foreach (var lv in new[] { folderList, filesList, drivesList, snapList, diffList, dupList, cleanList })
+                if (lv != null) lv.Invalidate();
+            if (cleanList != null && cleanItems != null) FillCleanupList();
+            if (treemap != null) treemap.Rebuild();
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -2276,7 +2385,7 @@ namespace DiskUsage
             btnAdmin.Visible = !IsAdmin();
             ToolStripManager.Renderer = new ThemedRenderer();   // одна тема для всіх панелей і меню (і для діалогів)
             ts.Items.AddRange(new ToolStripItem[] { btnDrive, btnRescan, btnStop, new ToolStripSeparator(), btnUp,
-                                                    new ToolStripSeparator(), BuildExportButton(), btnAdmin });
+                                                    new ToolStripSeparator(), BuildExportButton(), btnAdmin, BuildThemeButton() });
 
             foreach (ToolStripItem item in ts.Items)
                 if (!(item is ToolStripSeparator)) item.Padding = new Padding(Dpi(6), Dpi(3), Dpi(6), Dpi(3));
@@ -2312,7 +2421,7 @@ namespace DiskUsage
             ctx.Opening += OnCtxOpening;
 
             // Вкладки
-            tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(Dpi(12), Dpi(4)) };
+            tabs = new ThemedTabControl { Dock = DockStyle.Fill, Padding = new Point(Dpi(12), Dpi(4)) };
             tabDrives = new TabPage("Диски");
             tabFolders = new TabPage("Папки");
             tabFiles = new TabPage("Найбільші файли");
@@ -2344,14 +2453,14 @@ namespace DiskUsage
         void BuildDrivesTab()
         {
             drivesList = new BufferedListView { SmallImageList = icons };
-            drivesList.Columns.Add("Диск", Dpi(90));
-            drivesList.Columns.Add("Мітка", Dpi(130));
-            drivesList.Columns.Add("Тип / ФС", Dpi(120));
-            drivesList.Columns.Add("Носій", Dpi(100));
+            drivesList.Columns.Add("Диск", Dpi(70));
+            drivesList.Columns.Add("Мітка", Dpi(100));
+            drivesList.Columns.Add("Тип / ФС", Dpi(160));
+            drivesList.Columns.Add("Носій", Dpi(90));
             drivesList.Columns.Add("Обсяг", Dpi(80), HorizontalAlignment.Right);
             drivesList.Columns.Add("Зайнято", Dpi(80), HorizontalAlignment.Right);
             drivesList.Columns.Add("Вільно", Dpi(80), HorizontalAlignment.Right);
-            var fillColumn = drivesList.Columns.Add("Заповнення", Dpi(180));
+            var fillColumn = drivesList.Columns.Add("Заповнення", Dpi(150));
             SetupShareBar(drivesList, fillColumn.Index, it =>
             {
                 // Лише готове число з LoadDrives: ця функція викликається при кожному перемальовуванні, а читання
@@ -2360,7 +2469,7 @@ namespace DiskUsage
                 Drives.DriveFacts f;
                 return d != null && driveFacts.TryGetValue(d.Name, out f) ? f.Fill : 0;
             }, Theme.FillColor);
-            drivesList.Columns.Add("Стан", Dpi(110));
+            drivesList.Columns.Add("Стан", Dpi(100));
             drivesList.Columns.Add("Темп.", Dpi(55), HorizontalAlignment.Right);
             drivesList.Columns.Add("Знос", Dpi(55), HorizontalAlignment.Right);
             drivesList.Columns.Add("Модель", Dpi(220));
@@ -2674,12 +2783,10 @@ namespace DiskUsage
 
         void SetupShareBar(BufferedListView lv, int barColumn, Func<ListViewItem, double> share, Func<double, Color> color)
         {
-            lv.OwnerDraw = true;
-            lv.DrawColumnHeader += (s, e) => { e.DrawDefault = true; };
-            lv.DrawItem += (s, e) => { };
             lv.DrawSubItem += (s, e) =>
             {
-                if (e.ColumnIndex != barColumn) { e.DrawDefault = true; return; }
+                if (e.ColumnIndex != barColumn) return;
+                e.DrawDefault = false;
                 double f = share(e.Item);
                 bool sel = e.Item.Selected;
                 var b = e.Bounds;

@@ -35,6 +35,26 @@ namespace DiskUsage
             return d;
         }
 
+        public static string GetString(string key, string fallback)
+        {
+            string v;
+            return Read().TryGetValue(key, out v) ? v : fallback;
+        }
+
+        public static string SetString(string key, string value)
+        {
+            try
+            {
+                var d = Read();
+                d[key] = value;
+                Directory.CreateDirectory(Dir);
+                File.WriteAllLines(FilePath, d.Select(kv => kv.Key + "=" + kv.Value).ToArray());
+                return null;
+            }
+            catch (IOException ex) { return ex.Message; }
+            catch (UnauthorizedAccessException ex) { return ex.Message; }
+        }
+
         public static bool GetBool(string key, bool fallback)
         {
             string v;

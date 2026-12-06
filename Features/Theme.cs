@@ -65,8 +65,11 @@ namespace DiskUsage
         };
     }
 
-    /// <summary>Роль кольору для елемента, що має перефарбовуватись при зміні теми.</summary>
+    /// <summary>Роль кольору тексту для елемента, що має перефарбовуватись при зміні теми.</summary>
     enum ThemeRole { Muted, Error, Warning, Good }
+
+    /// <summary>Роль фону: звичайна поверхня, поле списку/тексту, смуга-заголовок.</summary>
+    enum BackRole { Surface, Window, Band }
 
     static class Theme
     {
@@ -79,6 +82,25 @@ namespace DiskUsage
 
         // Елементи з роллю: повторно фарбуються при зміні теми. Слабких посилань не потрібно: вони живуть стільки ж, скільки вікно.
         static readonly List<KeyValuePair<Component, ThemeRole>> roles = new List<KeyValuePair<Component, ThemeRole>>();
+
+        static readonly List<KeyValuePair<Control, BackRole>> backs = new List<KeyValuePair<Control, BackRole>>();
+
+        public static bool HasRole(Component c) { return roles.Exists(kv => kv.Key == c); }
+        public static bool HasBack(Control c) { return backs.Exists(kv => kv.Key == c); }
+
+        public static Color Of(BackRole r)
+        {
+            return r == BackRole.Window ? P.Window : r == BackRole.Band ? P.Band : P.Surface;
+        }
+
+        /// <summary>Фарбує фон елемента за роллю й запам'ятовує, щоб перефарбувати при зміні теми.</summary>
+        public static T Back<T>(T c, BackRole role) where T : Control
+        {
+            backs.RemoveAll(kv => kv.Key == c);
+            backs.Add(new KeyValuePair<Control, BackRole>(c, role));
+            c.BackColor = Of(role);
+            return c;
+        }
 
         public static Color Of(ThemeRole r)
         {
@@ -130,7 +152,9 @@ namespace DiskUsage
             Mode = mode;
             bool dark = !HighContrast && (mode == ThemeMode.Dark || (mode == ThemeMode.System && SystemIsDark()));
             P = dark ? Palette.DarkTheme : Palette.Light;
+            SetAppMode(dark);
             foreach (var kv in roles) SetFore(kv.Key, Of(kv.Value));
+            foreach (var kv in backs) kv.Key.BackColor = Of(kv.Value);
             var h = Changed;
             if (h != null) h();
         }
@@ -145,6 +169,41 @@ namespace DiskUsage
 
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
         static extern int SetWindowTheme(IntPtr hwnd, string subAppName, string subIdList);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+        static extern IntPtr GetProcAddress(IntPtr module, IntPtr ordinal);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr LoadLibrary(string name);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        delegate int PreferredAppMode(int mode);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        delegate void FlushMenus();
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        delegate bool AllowDarkForWindow(IntPtr hwnd, bool allow);
+
+        static void AllowDark(IntPtr hwnd, bool allow)
+        {
+            try
+            {
+                IntPtr f = GetProcAddress(LoadLibrary("uxtheme.dll"), (IntPtr)133);
+                if (f != IntPtr.Zero) ((AllowDarkForWindow)Marshal.GetDelegateForFunctionPointer(f, typeof(AllowDarkForWindow)))(hwnd, allow);
+            }
+            catch (Exception ex) { if (!(ex is DllNotFoundException || ex is EntryPointNotFoundException || ex is MarshalDirectiveException || ex is AccessViolationException)) throw; }
+        }
+
+        /// <summary>Недокументований, але стабільний виклик uxtheme (ординали 135, 136): темні смуги прокрутки й меню.
+        /// Якщо його немає — просто нічого не відбувається, програма лишається працездатною.</summary>
+        static void SetAppMode(bool dark)
+        {
+            try
+            {
+                IntPtr ux = LoadLibrary("uxtheme.dll");
+                IntPtr set = GetProcAddress(ux, (IntPtr)135), flush = GetProcAddress(ux, (IntPtr)136);
+                if (set != IntPtr.Zero) ((PreferredAppMode)Marshal.GetDelegateForFunctionPointer(set, typeof(PreferredAppMode)))(dark ? 2 : 3);
+                if (flush != IntPtr.Zero) ((FlushMenus)Marshal.GetDelegateForFunctionPointer(flush, typeof(FlushMenus)))();
+            }
+            catch (Exception ex) { if (!(ex is DllNotFoundException || ex is EntryPointNotFoundException || ex is MarshalDirectiveException || ex is AccessViolationException)) throw; }
+        }
 
         const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19;
 
@@ -165,8 +224,18 @@ namespace DiskUsage
         /// <summary>Тема візуальних стилів для рідного елемента: темні смуги прокрутки й поля або звичайний «Explorer».</summary>
         public static void StyleNative(Control c)
         {
-            if (c == null || !c.IsHandleCreated) return;
-            try { SetWindowTheme(c.Handle, P.Dark ? "DarkMode_Explorer" : "Explorer", null); }
+            if (c == null) return;
+            if (!c.IsHandleCreated)
+            {
+                // Дескриптор з'явиться пізніше (вкладка ще не показувалась): застосуємо тоді
+                EventHandler once = null;
+                once = (s, e) => { c.HandleCreated -= once; StyleNative(c); };
+                c.HandleCreated += once;
+                return;
+            }
+            string name = P.Dark ? (c is ComboBox ? "DarkMode_CFD" : "DarkMode_Explorer") : (c is ComboBox ? "CFD" : "Explorer");
+            AllowDark(c.Handle, P.Dark);
+            try { SetWindowTheme(c.Handle, name, null); }
             catch (DllNotFoundException) { }
             catch (EntryPointNotFoundException) { }
         }
