@@ -1,0 +1,54 @@
+name: Release
+
+# Запускається, коли пушиться тег вигляду v1.2.3: збирає програму й прикріплює архів до релізу.
+# Якщо релізу з цим тегом ще немає, створює його з тексту RELEASE_NOTES.md.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: |
+          call build.cmd > build.log 2>&1
+          set RC=%ERRORLEVEL%
+          type build.log
+          exit /b %RC%
+
+      - name: Fail on compiler warnings
+        shell: pwsh
+        run: |
+          if (Select-String -Path build.log -Pattern 'warning CS' -Quiet) {
+            Write-Error 'Збірка має бути без попереджень компілятора.'
+          }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $dir = "pkg"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item DiskUsage.exe, README.md, CHANGELOG.md $dir
+          Compress-Archive -Path "$dir\*" -DestinationPath "DiskUsage-$version.zip"
+          "ASSET=DiskUsage-$version.zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Publish release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:GITHUB_REF_NAME $env:ASSET --clobber
+          } else {
+            gh release create $env:GITHUB_REF_NAME $env:ASSET --title "Disk Usage $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file RELEASE_NOTES.md --verify-tag
+          }
