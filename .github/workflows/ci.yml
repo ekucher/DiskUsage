@@ -54,6 +54,7 @@ jobs:
           # Документація й код (файли, де саме правило описано, виключено)
           $bad += git grep -n -E $pattern -- '*.md' '*.cs' '*.yml' ':!CLAUDE.md' ':!.github/workflows/ci.yml'
           if ($bad) { $bad; Write-Error 'Знайдено сліди інструментів генерації коду.' }
+          exit 0   # git grep без збігів повертає 1 — це не помилка
 
       - uses: actions/upload-artifact@v4
         with:
