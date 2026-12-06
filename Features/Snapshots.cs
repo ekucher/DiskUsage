@@ -80,7 +80,7 @@ namespace DiskUsage
             ms.WriteByte(EndMarker);
             return new Captured
             {
-                Root = root.Name, Taken = taken, TotalSize = root.Size, Files = root.Files, Dirs = root.Dirs,
+                Root = NetworkPaths.Canonical(root.Name), Taken = taken, TotalSize = root.Size, Files = root.Files, Dirs = root.Dirs,
                 NodeCount = count, Data = ms.ToArray()
             };
         }
@@ -466,7 +466,7 @@ namespace DiskUsage
         static string NormRoot(string root)
         {
             if (root == null) return "";
-            return root.TrimEnd('\\', '/');
+            return NetworkPaths.Canonical(root);
         }
 
         static string MakeBaseName(string root, DateTime taken)

@@ -185,6 +185,8 @@ namespace DiskUsage
         {
             if (n == null || !n.IsDir || scanning) return;
             string dir = n.FullPath;
+            string nasNote = NetworkReadOnlyNote(dir);
+            if (nasNote != null) { MessageBox.Show(this, nasNote, "Стиснення вимкнено", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             CompressionKind kind;
             bool decompress;
             using (var dlg = new CompressDialog(this, dir, n.Size))

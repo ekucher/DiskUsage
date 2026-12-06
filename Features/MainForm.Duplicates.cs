@@ -174,6 +174,11 @@ namespace DiskUsage
                 MessageBox.Show(this, "Папку не знайдено:\n" + folder, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            if (Native.IsRemotePath(folder) &&
+                MessageBox.Show(this, "Це мережевий шар (NAS). Щоб знайти дублікати, програма має ПРОЧИТАТИ по мережі вміст кожного файлу з однаковим розміром — " +
+                                      "для великих шарів це може тривати години й навантажить NAS і мережу.\n\nВидаляти файли на NAS ця програма не вміє: результат лише для перегляду.\n\nПродовжити пошук?",
+                                "Пошук дублікатів на NAS", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
             dupFolder.Text = folder;
             long minSize = DupMinSizes[Math.Max(0, dupMinSize.SelectedIndex)];
 
@@ -329,6 +334,13 @@ namespace DiskUsage
                 }
             }
             foreach (var f in files) if (!ShellCanHandle(f.Path)) return;
+            var onNas = files.FirstOrDefault(f => Native.IsRemotePath(f.Path));
+            if (onNas != null)
+            {
+                MessageBox.Show(this, NetworkReadOnlyNote(onNas.Path) + "\n\nФайл на шарі:\n" + onNas.Path, "Видалення вимкнено",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
 
             long total = files.Sum(f => f.Allocated);
             var noBin = files.Where(f => !Drives.HasRecycleBin(f.Path)).ToList();

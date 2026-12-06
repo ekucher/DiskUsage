@@ -21,7 +21,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Disk Usage")]
 [assembly: System.Reflection.AssemblyProduct("Disk Usage")]
-[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
 
 namespace DiskUsage
 {
@@ -368,6 +368,13 @@ namespace DiskUsage
         /// справжній розмір окремо. Решті файлів вистачає AllocationSize з переліку, без додаткових звернень.</summary>
         public static long OnDiskSize(string fullPath, DirEntry e)
         {
+            if (IsRemotePath(fullPath))
+            {
+                // Мережевий шар: сервер (NAS) нерідко віддає AllocationSize = 0 для всіх файлів — тоді беремо логічний розмір.
+                // Хмарні заглушки лишаються нульовими, як і на локальних дисках.
+                if (e.Allocated == 0 && e.Logical > 0 && (e.Attributes & ATTR_CLOUD_ONLY) == 0) return e.Logical;
+                return e.Allocated;
+            }
             bool reparse = (e.Attributes & ATTR_REPARSE) != 0;
             bool wofTag = reparse && e.ReparseTag == TAG_WOF;
             if (!wofTag && (e.Allocated != 0 || e.Logical <= 1024 ||
@@ -386,7 +393,7 @@ namespace DiskUsage
         const uint DRIVE_REMOTE = 4;
 
         /// <summary>Чи лежить шлях на мережевому ресурсі (UNC або відображений диск). Результат для диска кешується.</summary>
-        static bool IsRemotePath(string path)
+        public static bool IsRemotePath(string path)
         {
             if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return true;
             if (path.StartsWith(@"\\?\")) path = path.Substring(4);
@@ -400,6 +407,25 @@ namespace DiskUsage
                 remoteDrives[root] = remote;
             }
             return remote;
+        }
+
+        /// <summary>Помилки Win32, після яких мережевий запит має сенс повторити (обрив, таймаут, сервер зайнятий).</summary>
+        public static bool IsTransientNetworkError(int err)
+        {
+            switch (err)
+            {
+                case 53:    // ERROR_BAD_NETPATH
+                case 54:    // ERROR_NETWORK_BUSY
+                case 55:    // ERROR_DEV_NOT_EXIST
+                case 59:    // ERROR_UNEXP_NET_ERR
+                case 64:    // ERROR_NETNAME_DELETED
+                case 121:   // ERROR_SEM_TIMEOUT
+                case 1167:  // ERROR_DEVICE_NOT_CONNECTED
+                case 1231:  // ERROR_NETWORK_UNREACHABLE
+                case 1236:  // ERROR_CONNECTION_ABORTED
+                    return true;
+                default: return false;
+            }
         }
 
         public static string LongPath(string p)
@@ -625,7 +651,10 @@ namespace DiskUsage
 
         public volatile bool Cancel;
         public volatile string Current = "";
-        public long FileCount, DirCount, Bytes, ErrorDirs, CloudFiles, HardlinkDuplicates, HardlinkBytes;
+        public long FileCount, DirCount, Bytes, ErrorDirs, CloudFiles, HardlinkDuplicates, HardlinkBytes, SkippedLinks, NetworkRetriesDone;
+        const int NetworkRetries = 2;
+        bool remote;   // сканується мережевий шлях (UNC або відображений диск)
+        public bool IsRemote { get { return remote; } }
         public readonly ConcurrentDictionary<string, ExtCounter> Ext =
             new ConcurrentDictionary<string, ExtCounter>(StringComparer.OrdinalIgnoreCase);
         public readonly List<Node> BigFiles = new List<Node>();
@@ -641,7 +670,7 @@ namespace DiskUsage
         /// <summary>Скидає лічильники після невдалої спроби іншим способом, перед звичайним обходом.</summary>
         public void ResetCounters()
         {
-            FileCount = DirCount = Bytes = ErrorDirs = CloudFiles = HardlinkDuplicates = HardlinkBytes = 0;
+            FileCount = DirCount = Bytes = ErrorDirs = CloudFiles = HardlinkDuplicates = HardlinkBytes = SkippedLinks = NetworkRetriesDone = 0;
             Ext.Clear();
             lock (BigFiles) BigFiles.Clear();
             foreach (var set in seenIds) lock (set) set.Clear();
@@ -677,6 +706,7 @@ namespace DiskUsage
         public Node Scan(string root)
         {
             var node = new Node { Name = root, Kind = NodeKind.Dir };
+            remote = Native.IsRemotePath(root);
             ScanDir(node, root.EndsWith("\\") ? root : root + "\\", 0);
             return node;
         }
@@ -707,6 +737,14 @@ namespace DiskUsage
 
             var entries = new List<DirEntry>();
             int err = Native.ReadDirectory(path, entries);
+            // Мережа капризна (NAS «прокидається», обрив з'єднання): коротко повторюємо лише на мережевих шляхах (корінь не повторюємо: недоступний сервер відповів би втричі довше)
+            for (int attempt = 0; remote && depth > 0 && attempt < NetworkRetries && Native.IsTransientNetworkError(err) && !Cancel; attempt++)
+            {
+                Interlocked.Increment(ref NetworkRetriesDone);
+                Thread.Sleep(300 << (attempt * 2));   // 300 мс, 1,2 с
+                entries.Clear();
+                err = Native.ReadDirectory(path, entries);
+            }
             if (err == Native.ERROR_FILE_NOT_FOUND || err == Native.ERROR_PATH_NOT_FOUND) err = 0; // папку видалили під час сканування — вважаємо порожньою
             if (err != 0)
             {
@@ -729,16 +767,26 @@ namespace DiskUsage
                 if ((e.Attributes & Native.ATTR_DIRECTORY) != 0)
                 {
                     // Junction / symlink / точку монтування не обходимо: інакше подвійний облік і цикли
+                    // На мережевому шарі не заходимо в жоден reparse point (символічні посилання Linux тощо)
                     if ((e.Attributes & Native.ATTR_REPARSE) != 0 &&
-                        (e.ReparseTag == Native.TAG_MOUNT_POINT || e.ReparseTag == Native.TAG_SYMLINK))
+                        (remote || e.ReparseTag == Native.TAG_MOUNT_POINT || e.ReparseTag == Native.TAG_SYMLINK))
+                    {
+                        Interlocked.Increment(ref SkippedLinks);
                         continue;
+                    }
                     subdirs.Add(new Node { Name = e.Name, Parent = dir, Kind = NodeKind.Dir });
                     continue;
                 }
 
                 long size, logical = e.Logical;
                 if ((e.Attributes & Native.ATTR_CLOUD_ONLY) != 0) Interlocked.Increment(ref CloudFiles);
-                if (FirstSighting(e.FileId)) size = Native.OnDiskSize(path + e.Name, e);   // повтор жорсткого посилання файла не відкриваємо
+                if (remote && (e.Attributes & Native.ATTR_REPARSE) != 0 && e.ReparseTag == Native.TAG_SYMLINK)
+                {
+                    // Символічне посилання на шарі: саме посилання не займає місця, ціль пораховано окремо (або лежить поза шаром)
+                    Interlocked.Increment(ref SkippedLinks);
+                    size = 0; logical = 0;
+                }
+                else if (FirstSighting(e.FileId)) size = Native.OnDiskSize(path + e.Name, e);   // повтор жорсткого посилання файла не відкриваємо
                 else
                 {
                     size = e.Allocated;
@@ -1961,7 +2009,7 @@ namespace DiskUsage
         readonly float dpiScale;
 
         ToolStripDropDownButton btnDrive;
-        ToolStripButton btnFolder, btnStop, btnRescan, btnUp, btnAdmin;
+        ToolStripButton btnFolder, btnNetwork, btnStop, btnRescan, btnUp, btnAdmin;
         Label pathLabel;
         TabControl tabs;
         TabPage tabDrives, tabFolders, tabFiles, tabExt, tabDups, tabChanges, tabCleanup;
@@ -2123,6 +2171,8 @@ namespace DiskUsage
             btnDrive.DropDownOpening += (s, e) => FillDriveMenu();
             btnFolder = new ToolStripButton("📁 Сканувати папку…");
             btnFolder.Click += (s, e) => ChooseFolder();
+            btnNetwork = new ToolStripButton("🌐 Мережевий шлях…") { ToolTipText = "Сканувати шар NAS (\\\\сервер\\шар) — лише читання" };
+            btnNetwork.Click += (s, e) => ChooseNetworkPath();
             btnRescan = new ToolStripButton("⟳ Пересканувати") { Enabled = false };
             btnRescan.Click += (s, e) => { if (rootNode != null) StartScan(rootNode.Name); };
             btnStop = new ToolStripButton("■ Стоп") { Enabled = false, ToolTipText = "Зупинити сканування (Esc)" };
@@ -2133,7 +2183,7 @@ namespace DiskUsage
             btnAdmin.ToolTipText = "Без прав адміністратора частина системних папок недоступна і не буде врахована";
             btnAdmin.Click += (s, e) => RestartAsAdmin();
             btnAdmin.Visible = !IsAdmin();
-            ts.Items.AddRange(new ToolStripItem[] { btnDrive, btnFolder, btnRescan, btnStop, new ToolStripSeparator(), btnUp,
+            ts.Items.AddRange(new ToolStripItem[] { btnDrive, btnFolder, btnNetwork, btnRescan, btnStop, new ToolStripSeparator(), btnUp,
                                                     new ToolStripSeparator(), BuildExportButton(), btnAdmin });
 
             pathLabel = new Label
@@ -2730,6 +2780,8 @@ namespace DiskUsage
         {
             if (n == null || n.IsGroup || scanning) return;
             string path = n.FullPath;
+            string nasNote = NetworkReadOnlyNote(path);
+            if (nasNote != null) { MessageBox.Show(this, nasNote, "Дефрагментацію вимкнено", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
             string fs = Storage.FileSystemName(path);
             if (!string.Equals(fs, "NTFS", StringComparison.OrdinalIgnoreCase))
             {
@@ -2826,20 +2878,22 @@ namespace DiskUsage
                     // Тип носія питаємо лише в локальних дисків: мережеві не відповідають, а запит до них може зависнути
                     var media = d.DriveType == DriveType.Network || d.DriveType == DriveType.CDRom ? new MediaInfo() : Storage.QueryMedia(root);
                     driveMedia[root] = media;
-                    it.SubItems.Add(d.DriveType == DriveType.Network ? "—" : media.Label);
+                    it.SubItems.Add(d.DriveType == DriveType.Network ? "NAS / мережа" : media.Label);
                     it.SubItems.Add(Display.Size(d.TotalSize));
                     it.SubItems.Add(Display.Size(Drives.Used(d)));
                     it.SubItems.Add(Display.Size(d.TotalFreeSpace));
                     it.SubItems.Add("");
                     it.SubItems.Add(""); it.SubItems.Add(""); it.SubItems.Add("");   // стан, температура, знос — заповнюються асинхронно
-                    it.SubItems.Add(media.Model);
+                    it.SubItems.Add(d.DriveType == DriveType.Network ? (NetworkPaths.MappedUnc(root) ?? "") : media.Model);
                     drivesList.Items.Add(it);
                 }
                 catch { }
             }
+            AddDisconnectedNetworkDrives();
             drivesList.EndUpdate();
             FillDriveMenu();
             FillHealthColumns();
+            StartNetworkPings();
         }
 
         void FillDriveMenu()
@@ -2884,7 +2938,9 @@ namespace DiskUsage
             if (scanning) return;
             try { path = Path.GetFullPath(path); } catch { }
             if (path.Length > 3 && path.EndsWith("\\")) path = path.TrimEnd('\\');
-            if (!Directory.Exists(path))
+            // Перевірку мережевого шляху робимо у фоні: недоступний сервер може відповідати десятки секунд
+            bool remotePath = Native.IsRemotePath(path);
+            if (!remotePath && !Directory.Exists(path))
             {
                 MessageBox.Show(this, "Папку не знайдено:\n" + path, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -2894,14 +2950,21 @@ namespace DiskUsage
             scanner = new Scanner();
             var sc = scanner;
             SetScanningUi(true);
-            pathLabel.Text = "Сканування: " + path;
+            pathLabel.Text = (remotePath ? "Підключення до мережевого шляху, потім сканування: " : "Сканування: ") + path;
             stopwatch = Stopwatch.StartNew();
             timer.Start();
 
             var t = new Thread(() =>
             {
                 Node root = null; Exception err = null;
-                try { root = ScanTree(sc, path); } catch (Exception ex) { err = ex; }
+                try
+                {
+                    if (remotePath && !Directory.Exists(path))
+                        throw new IOException("Мережевий шлях недоступний (сервер вимкнено, шлях невірний або немає доступу):\n" + path +
+                                              "\n\nЯкщо потрібен логін, підключіться до шару через Провідник — Windows запам'ятає облікові дані.");
+                    root = ScanTree(sc, path);
+                }
+                catch (Exception ex) { err = ex; }
                 try { BeginInvoke((MethodInvoker)delegate { ScanDone(sc, root, err); }); } catch { }
             });
             t.IsBackground = true;
@@ -2934,7 +2997,7 @@ namespace DiskUsage
 
         void SetScanningUi(bool on)
         {
-            btnDrive.Enabled = btnFolder.Enabled = !on;
+            btnDrive.Enabled = btnFolder.Enabled = btnNetwork.Enabled = !on;
             btnRescan.Enabled = !on && rootNode != null;
             btnStop.Enabled = on;
             progress.Visible = on || dupRunning;
@@ -3005,6 +3068,13 @@ namespace DiskUsage
             if (sc.HardlinkDuplicates > 0)
                 parts.Add("жорсткі посилання враховано один раз (" + Display.Num(sc.HardlinkDuplicates) + " повторів, " + Display.Size(sc.HardlinkBytes) + ")");
             if (sc.CloudFiles > 0) parts.Add("хмарних файлів: " + Display.Num(sc.CloudFiles));
+            if (sc.IsRemote)
+            {
+                parts.Add("мережевий шар: розмір за даними сервера, лише читання");
+                if (sc.SkippedLinks > 0) parts.Add("символічних посилань пропущено: " + Display.Num(sc.SkippedLinks));
+                if (sc.NetworkRetriesDone > 0) parts.Add("повторів через збої мережі: " + Display.Num(sc.NetworkRetriesDone));
+                if (sc.ErrorDirs > 0 && !sc.Cancel) parts.Insert(1, "ЧАСТКОВЕ СКАНУВАННЯ");
+            }
             statusLabel.Text = string.Join("   •   ", parts);
             LoadDrives();
             UpdateExportEnabled();
@@ -3250,6 +3320,8 @@ namespace DiskUsage
             if (n == null || n.IsGroup || n.Parent == null || scanning) return;
             string path = n.FullPath;
             if (!ShellCanHandle(path)) return;
+            string nasNote = NetworkReadOnlyNote(path);
+            if (nasNote != null) { MessageBox.Show(this, nasNote, "Видалення вимкнено", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
 
             bool recyclable = Drives.HasRecycleBin(path);
             string what = path + "\n\nНа диску: " + Display.Size(n.Size) + (n.IsDir ? "\nФайлів: " + Display.Num(n.Files) : "");
@@ -3408,6 +3480,8 @@ namespace DiskUsage
             if (n == null || n.IsGroup || n.Parent == null || scanning) return;
             string path = n.FullPath;
             if (!ShellCanHandle(path)) return;
+            string nasNote = NetworkReadOnlyNote(path);
+            if (nasNote != null) { MessageBox.Show(this, nasNote, "Переміщення вимкнено", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
 
             string target;
             using (var dlg = new FolderBrowserDialog { Description = "Куди перемістити «" + n.Name + "» (" + Display.Size(n.Size) + ")? Оберіть папку на іншому диску.",
