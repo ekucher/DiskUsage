@@ -21,7 +21,7 @@ namespace DiskUsage
 
         ToolStripDropDownButton BuildExportButton()
         {
-            btnExport = new ToolStripDropDownButton("⇩ Експорт") { Enabled = false, ToolTipText = "Зберегти результати останнього сканування у файл" };
+            btnExport = ThemeIcons.Set(new ToolStripDropDownButton("Експорт") { Enabled = false, ToolTipText = "Зберегти результати останнього сканування у файл" }, ThemeIcons.Export);
             btnExport.DropDownItems.Add(new ToolStripMenuItem("Звіт HTML…", null, (s, e) => Export(ExportKind.Html)));
             btnExport.DropDownItems.Add(new ToolStripSeparator());
             btnExport.DropDownItems.Add(new ToolStripMenuItem("Дерево папок (CSV)…", null, (s, e) => Export(ExportKind.TreeCsv)));

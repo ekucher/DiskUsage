@@ -2097,7 +2097,7 @@ namespace DiskUsage
         readonly float dpiScale;
 
         ToolStripDropDownButton btnDrive;
-        ToolStripButton btnFolder, btnNetwork, btnStop, btnRescan, btnUp, btnAdmin;
+        ToolStripButton btnStop, btnRescan, btnUp, btnAdmin;
         Label pathLabel;
         TabControl tabs;
         TabPage tabDrives, tabFolders, tabFiles, tabExt, tabDups, tabChanges, tabCleanup;
@@ -2256,25 +2256,30 @@ namespace DiskUsage
         void BuildUi()
         {
             // Панель інструментів
-            var ts = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(Dpi(6), Dpi(3), Dpi(6), Dpi(3)) };
-            btnDrive = new ToolStripDropDownButton("💽 Сканувати диск");
+            ThemeIcons.Px = Dpi(16);
+            var ts = new ToolStrip
+            {
+                GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(Dpi(6), Dpi(3), Dpi(6), Dpi(3)),
+                Renderer = new ThemedRenderer(), ImageScalingSize = new Size(ThemeIcons.Px, ThemeIcons.Px)
+            };
+            btnDrive = ThemeIcons.Set(new ToolStripDropDownButton("Сканувати") { ToolTipText = "Сканувати диск, папку або мережевий шар (NAS)" }, ThemeIcons.Search);
             btnDrive.DropDownOpening += (s, e) => FillDriveMenu();
-            btnFolder = new ToolStripButton("📁 Сканувати папку…");
-            btnFolder.Click += (s, e) => ChooseFolder();
-            btnNetwork = new ToolStripButton("🌐 Мережевий шлях…") { ToolTipText = "Сканувати шар NAS (\\\\сервер\\шар) — лише читання" };
-            btnNetwork.Click += (s, e) => ChooseNetworkPath();
-            btnRescan = new ToolStripButton("⟳ Пересканувати") { Enabled = false };
+            btnRescan = ThemeIcons.Set(new ToolStripButton("Пересканувати") { Enabled = false }, ThemeIcons.Refresh);
             btnRescan.Click += (s, e) => { if (rootNode != null) StartScan(rootNode.Name); };
-            btnStop = new ToolStripButton("■ Стоп") { Enabled = false, ToolTipText = "Зупинити сканування (Esc)" };
+            btnStop = ThemeIcons.Set(new ToolStripButton("Стоп") { Enabled = false, ToolTipText = "Зупинити сканування (Esc)" }, ThemeIcons.Stop);
             btnStop.Click += (s, e) => { if (scanner != null) scanner.Cancel = true; };
-            btnUp = new ToolStripButton("▲ Вгору") { Enabled = false };
+            btnUp = ThemeIcons.Set(new ToolStripButton("Вгору") { Enabled = false }, ThemeIcons.Up);
             btnUp.Click += (s, e) => GoUp();
-            btnAdmin = new ToolStripButton("🛡 Перезапустити як адміністратор") { Alignment = ToolStripItemAlignment.Right };
+            btnAdmin = ThemeIcons.Set(new ToolStripButton("Перезапустити як адміністратор") { Alignment = ToolStripItemAlignment.Right }, ThemeIcons.Shield);
             btnAdmin.ToolTipText = "Без прав адміністратора частина системних папок недоступна і не буде врахована";
             btnAdmin.Click += (s, e) => RestartAsAdmin();
             btnAdmin.Visible = !IsAdmin();
-            ts.Items.AddRange(new ToolStripItem[] { btnDrive, btnFolder, btnNetwork, btnRescan, btnStop, new ToolStripSeparator(), btnUp,
+            ToolStripManager.Renderer = new ThemedRenderer();   // одна тема для всіх панелей і меню (і для діалогів)
+            ts.Items.AddRange(new ToolStripItem[] { btnDrive, btnRescan, btnStop, new ToolStripSeparator(), btnUp,
                                                     new ToolStripSeparator(), BuildExportButton(), btnAdmin });
+
+            foreach (ToolStripItem item in ts.Items)
+                if (!(item is ToolStripSeparator)) item.Padding = new Padding(Dpi(6), Dpi(3), Dpi(6), Dpi(3));
 
             pathLabel = new Label
             {
@@ -2285,7 +2290,7 @@ namespace DiskUsage
             };
 
             // Статус
-            var ss = new StatusStrip();
+            var ss = new StatusStrip { Renderer = new ThemedRenderer() };
             statusLabel = new ToolStripStatusLabel { Spring = true, TextAlign = ContentAlignment.MiddleLeft, Text = "Готово" };
             progress = new ToolStripProgressBar { Style = ProgressBarStyle.Marquee, Visible = false, Size = new Size(Dpi(150), Dpi(16)) };
             ss.Items.Add(statusLabel);
@@ -2309,7 +2314,7 @@ namespace DiskUsage
             // Вкладки
             tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(Dpi(12), Dpi(4)) };
             tabDrives = new TabPage("Диски");
-            tabFolders = new TabPage("Папки і карта");
+            tabFolders = new TabPage("Папки");
             tabFiles = new TabPage("Найбільші файли");
             tabExt = new TabPage("Типи файлів");
             tabDups = new TabPage("Дублікати");
@@ -3012,6 +3017,17 @@ namespace DiskUsage
                 catch { }
             }
             if (btnDrive.DropDownItems.Count == 0) btnDrive.DropDownItems.Add(new ToolStripMenuItem("(дисків не знайдено)") { Enabled = false });
+
+            // Папка і мережа — той самий вхід «Сканувати», що й диски
+            btnDrive.DropDownItems.Add(new ToolStripSeparator());
+            btnDrive.DropDownItems.Add(new ToolStripMenuItem("Папка…", null, (s, e) => ChooseFolder()));
+            btnDrive.DropDownItems.Add(new ToolStripMenuItem("Мережевий шлях (NAS)…", null, (s, e) => ChooseNetworkPath())
+                { ToolTipText = "Сканувати шар SMB (\\\\сервер\\шар) — лише читання" });
+            foreach (string recent in NetworkPaths.LoadHistory().Take(5))
+            {
+                string path = recent;
+                btnDrive.DropDownItems.Add(new ToolStripMenuItem("    " + path, null, (s, e) => StartScan(path)));
+            }
         }
 
         void ScanSelectedDrive()
@@ -3097,7 +3113,7 @@ namespace DiskUsage
 
         void SetScanningUi(bool on)
         {
-            btnDrive.Enabled = btnFolder.Enabled = btnNetwork.Enabled = !on;
+            btnDrive.Enabled = !on;
             btnRescan.Enabled = !on && rootNode != null;
             btnStop.Enabled = on;
             progress.Visible = on || dupRunning;
