@@ -5,6 +5,9 @@ on:
     branches: [master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
@@ -16,6 +19,7 @@ jobs:
       - name: Build
         shell: cmd
         run: |
+          if exist DiskUsage.exe del DiskUsage.exe
           call build.cmd > build.log 2>&1
           set RC=%ERRORLEVEL%
           type build.log
@@ -34,13 +38,22 @@ jobs:
           if (-not (Test-Path DiskUsage.exe)) { Write-Error 'DiskUsage.exe не створено.' }
           (Get-Item DiskUsage.exe).VersionInfo | Format-List FileVersion
 
-      - name: Commit messages carry no tool attribution
-        if: github.event_name == 'pull_request'
+      - name: No tool attribution in commits or docs
         shell: pwsh
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          $msgs = git log "origin/$env:GITHUB_BASE_REF..HEAD" --format='%B'
-          $bad = $msgs | Select-String -Pattern 'Co-Authored-By: Claude|Claude-Session|Generated with Claude Code'
-          if ($bad) { $bad; Write-Error 'У повідомленнях комітів не має бути слідів інструментів генерації.' }
+          # Діапазон комітів: для PR — від бази, для пушу — від попереднього стану гілки
+          $range = $null
+          if ($env:BASE_REF) { $range = "origin/$env:BASE_REF..HEAD" }
+          elseif ($env:BEFORE -and $env:BEFORE -notmatch '^0+$') { $range = "$env:BEFORE..HEAD" }
+          $pattern = 'Co-Authored-By: Claude|Claude-Session|Generated with Claude|claude\.ai/code'
+          $bad = @()
+          if ($range) { $bad += git log $range --format='%H %B' | Select-String -Pattern $pattern }
+          # Документація й код (файли, де саме правило описано, виключено)
+          $bad += git grep -n -E $pattern -- '*.md' '*.cs' '*.yml' ':!CLAUDE.md' ':!.github/workflows/ci.yml'
+          if ($bad) { $bad; Write-Error 'Знайдено сліди інструментів генерації коду.' }
 
       - uses: actions/upload-artifact@v4
         with:

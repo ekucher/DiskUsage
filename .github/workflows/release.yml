@@ -2,10 +2,11 @@ name: Release
 
 # Запускається, коли пушиться тег вигляду v1.2.3: збирає програму й прикріплює архів до релізу.
 # Якщо релізу з цим тегом ще немає, створює його з тексту RELEASE_NOTES.md.
+# Тег має збігатися з AssemblyVersion у DiskUsage.cs і вказувати на коміт, що входить у master.
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: write
@@ -15,10 +16,25 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          git merge-base --is-ancestor HEAD origin/master
+          if ($LASTEXITCODE -ne 0) { Write-Error "Тег $tag не входить в історію master." }
+          $m = Select-String -Path DiskUsage.cs -Pattern 'AssemblyVersion\("([\d.]+)"\)'
+          $version = $m.Matches[0].Groups[1].Value
+          if ("$($tag.TrimStart('v')).0" -ne $version) {
+            Write-Error "Тег $tag не збігається з AssemblyVersion $version у DiskUsage.cs."
+          }
 
       - name: Build
         shell: cmd
         run: |
+          if exist DiskUsage.exe del DiskUsage.exe
           call build.cmd > build.log 2>&1
           set RC=%ERRORLEVEL%
           type build.log
@@ -30,6 +46,7 @@ jobs:
           if (Select-String -Path build.log -Pattern 'warning CS' -Quiet) {
             Write-Error 'Збірка має бути без попереджень компілятора.'
           }
+          if (-not (Test-Path DiskUsage.exe)) { Write-Error 'DiskUsage.exe не створено.' }
 
       - name: Package
         shell: pwsh
@@ -46,9 +63,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view $env:GITHUB_REF_NAME *> $null
+          $tag = $env:GITHUB_REF_NAME
+          $out = gh release view $tag 2>&1
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:GITHUB_REF_NAME $env:ASSET --clobber
+            gh release upload $tag $env:ASSET --clobber
+          } elseif ("$out" -match 'release not found') {
+            gh release create $tag $env:ASSET --title "Disk Usage $($tag.TrimStart('v'))" --notes-file RELEASE_NOTES.md --verify-tag
           } else {
-            gh release create $env:GITHUB_REF_NAME $env:ASSET --title "Disk Usage $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file RELEASE_NOTES.md --verify-tag
+            Write-Error "Не вдалося перевірити реліз: $out"
           }
