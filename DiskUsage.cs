@@ -1059,7 +1059,7 @@ namespace DiskUsage
                 {
                     var box = new Rectangle(x, y + (lineH - sw) / 2, sw, sw);
                     using (var b = new SolidBrush(it.Value)) draw.FillRectangle(b, box);
-                    draw.DrawRectangle(Pens.DimGray, box);
+                    using (var pen = new Pen(Theme.P.Muted)) draw.DrawRectangle(pen, box);
                     TextRenderer.DrawText(draw, it.Key, Font, new Rectangle(x + sw + Pad, y, w, lineH), ForeColor, flags);
                 }
                 x += w;
@@ -1069,7 +1069,7 @@ namespace DiskUsage
                 int w = TextRenderer.MeasureText(note, Font, Size.Empty, flags).Width + Pad;
                 if (x > Pad && x + w > width) { x = Pad; y += lineH; }
                 if (draw != null)
-                    TextRenderer.DrawText(draw, note, Font, new Rectangle(x, y, width - x, lineH), Color.DimGray, flags | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(draw, note, Font, new Rectangle(x, y, width - x, lineH), Theme.P.Muted, flags | TextFormatFlags.EndEllipsis);
             }
             return y + lineH + Pad / 2;
         }
@@ -1118,7 +1118,7 @@ namespace DiskUsage
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
-            BackColor = Color.FromArgb(36, 36, 40);
+            BackColor = Theme.P.MapBack;
         }
 
         public Node Root { get { return root; } set { root = value; selected = null; hot = null; dominantType.Clear(); Rebuild(); } }
@@ -1228,7 +1228,7 @@ namespace DiskUsage
                 if (root == null || root.Size <= 0 || root.Children == null || root.Children.Length == 0)
                 {
                     TextRenderer.DrawText(g, root == null ? "Оберіть диск або папку для сканування" : "Тут порожньо",
-                        Font, new Rectangle(0, 0, Width, Height), Color.Silver,
+                        Font, new Rectangle(0, 0, Width, Height), Theme.P.MapText,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
                     return;
                 }
@@ -2009,7 +2009,7 @@ namespace DiskUsage
             log = new TextBox
             {
                 Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
-                Font = new Font("Consolas", 9f), BackColor = SystemColors.Window
+                Font = new Font("Consolas", 9f), BackColor = Theme.P.Window
             };
             stopButton = new Button { Text = "Зупинити", AutoSize = true, Anchor = AnchorStyles.Right };
             stopButton.Click += (s, e) => { if (running) RequestCancel(); else Close(); };
@@ -2246,11 +2246,11 @@ namespace DiskUsage
 
         Label MakeHint(string text)
         {
-            return new Label
+            return Theme.Role(new Label
             {
-                Dock = DockStyle.Bottom, Height = Dpi(26), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.DimGray,
+                Dock = DockStyle.Bottom, Height = Dpi(26), TextAlign = ContentAlignment.MiddleLeft,
                 Padding = new Padding(Dpi(8), 0, 0, 0), Text = text
-            };
+            }, ThemeRole.Muted);
         }
 
         void BuildUi()
@@ -2279,7 +2279,7 @@ namespace DiskUsage
             pathLabel = new Label
             {
                 Dock = DockStyle.Top, AutoSize = false, Height = Dpi(28), TextAlign = ContentAlignment.MiddleLeft,
-                Padding = new Padding(Dpi(8), 0, Dpi(8), 0), BackColor = Color.FromArgb(240, 243, 248),
+                Padding = new Padding(Dpi(8), 0, Dpi(8), 0), BackColor = Theme.P.Band,
                 Font = new Font("Segoe UI Semibold", 9.5f), AutoEllipsis = true,
                 Text = "Оберіть диск (вкладка «Диски» — подвійний клік) або папку для аналізу"
             };
@@ -2354,7 +2354,7 @@ namespace DiskUsage
                 var d = it.Tag as DriveInfo;
                 Drives.DriveFacts f;
                 return d != null && driveFacts.TryGetValue(d.Name, out f) ? f.Fill : 0;
-            }, f => f >= 0.9 ? Color.FromArgb(218, 59, 1) : f >= 0.75 ? Color.FromArgb(234, 157, 0) : Color.FromArgb(38, 120, 220));
+            }, Theme.FillColor);
             drivesList.Columns.Add("Стан", Dpi(110));
             drivesList.Columns.Add("Темп.", Dpi(55), HorizontalAlignment.Right);
             drivesList.Columns.Add("Знос", Dpi(55), HorizontalAlignment.Right);
@@ -2403,7 +2403,7 @@ namespace DiskUsage
             {
                 var n = it.Tag as Node;
                 return (n == null || current == null || current.Size <= 0) ? 0 : (double)n.Size / current.Size;
-            }, f => Color.FromArgb(38, 120, 220));
+            }, f => Theme.P.Accent);
             folderList.ColumnClick += (s, e) =>
             {
                 folderSort.Click(e.Column, e.Column == ColName);
@@ -2512,7 +2512,7 @@ namespace DiskUsage
             FillExtFilter();
             var reset = new ToolStripButton("✕ Скинути") { ToolTipText = "Показати всі файли" };
             reset.Click += (s, e) => ResetFilesFilter();
-            filterCount = new ToolStripLabel { Alignment = ToolStripItemAlignment.Right, ForeColor = Color.DimGray };
+            filterCount = Theme.Role(new ToolStripLabel { Alignment = ToolStripItemAlignment.Right }, ThemeRole.Muted);
 
             // Пошук спрацьовує після паузи в наборі, щоб список не перебудовувався на кожну літеру
             filterDebounce = new System.Windows.Forms.Timer { Interval = 300 };
@@ -2636,7 +2636,7 @@ namespace DiskUsage
             extList.Columns.Add("Файлів", Dpi(100), HorizontalAlignment.Right);
             extList.Columns.Add("Середній розмір", Dpi(110), HorizontalAlignment.Right);
             SetupShareBar(extList, shareColumn.Index, it => { var r = it.Tag as ExtRow; return r == null ? 0 : r.Share; },
-                          f => Color.FromArgb(15, 157, 88));
+                          f => Theme.P.Good);
             tabExt.Controls.Add(extList);
             tabExt.Controls.Add(MakeHint("Статистика за весь останній скан; після видалень оновиться при пересканувані."));
         }
@@ -2678,17 +2678,17 @@ namespace DiskUsage
                 double f = share(e.Item);
                 bool sel = e.Item.Selected;
                 var b = e.Bounds;
-                using (var bg = new SolidBrush(sel ? SystemColors.Highlight : SystemColors.Window)) e.Graphics.FillRectangle(bg, b);
+                using (var bg = new SolidBrush(sel ? Theme.P.Selection : Theme.P.Window)) e.Graphics.FillRectangle(bg, b);
                 int textWidth = Dpi(48);
                 var track = new Rectangle(b.X + Dpi(4), b.Y + Dpi(4), Math.Max(0, b.Width - textWidth - Dpi(8)), Math.Max(2, b.Height - Dpi(8)));
                 if (track.Width > 4)
                 {
-                    using (var tb = new SolidBrush(Color.FromArgb(232, 234, 238))) e.Graphics.FillRectangle(tb, track);
+                    using (var tb = new SolidBrush(Theme.P.Track)) e.Graphics.FillRectangle(tb, track);
                     int filled = (int)Math.Round(track.Width * Math.Max(0, Math.Min(1, f)));
                     if (filled > 0) using (var fb = new SolidBrush(color(f))) e.Graphics.FillRectangle(fb, track.X, track.Y, filled, track.Height);
                 }
                 var textRect = new Rectangle(b.Right - textWidth - Dpi(4), b.Y, textWidth, b.Height);
-                TextRenderer.DrawText(e.Graphics, Display.Pct(f), lv.Font, textRect, sel ? SystemColors.HighlightText : SystemColors.WindowText,
+                TextRenderer.DrawText(e.Graphics, Display.Pct(f), lv.Font, textRect, sel ? Theme.P.SelectionText : Theme.P.WindowText,
                                       TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             };
         }
@@ -2699,9 +2699,9 @@ namespace DiskUsage
             string problem = n.HasOwnProblem ? n.Problem : null;
             string linkNote = problem == null && n.SkippedLinks > 0 ? "посилань пропущено: " + Display.Num(n.SkippedLinks) : null;
             var it = new ListViewItem(problem != null ? n.Name + "   (" + problem + ")" : linkNote != null ? n.Name + "   (" + linkNote + ")" : n.Name, IconFor(n)) { Tag = n };
-            if (n.Error != 0) it.ForeColor = Color.Firebrick;
-            else if (n.Incomplete) it.ForeColor = Color.DarkOrange;
-            else if (n.IsGroup || linkNote != null) it.ForeColor = Color.DimGray;
+            if (n.Error != 0) it.ForeColor = Theme.P.Error;
+            else if (n.Incomplete) it.ForeColor = Theme.P.Warning;
+            else if (n.IsGroup || linkNote != null) it.ForeColor = Theme.P.Muted;
             it.SubItems.Add(Display.Size(n.Size));
             it.SubItems.Add("");
             it.SubItems.Add(Display.Size(n.Logical));

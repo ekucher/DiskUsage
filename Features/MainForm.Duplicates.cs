@@ -49,7 +49,7 @@ namespace DiskUsage
             dupFind.Click += (s, e) => StartDupSearch();
             dupStop = new ToolStripButton("■ Стоп") { Enabled = false };
             dupStop.Click += (s, e) => { dupCancel = true; dupStop.Enabled = false; };
-            dupSummary = new ToolStripLabel { Alignment = ToolStripItemAlignment.Right, ForeColor = Color.DimGray };
+            dupSummary = Theme.Role(new ToolStripLabel { Alignment = ToolStripItemAlignment.Right }, ThemeRole.Muted);
             dupFolder.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { StartDupSearch(); e.SuppressKeyPress = true; } };
             bar.Items.AddRange(new ToolStripItem[]
             {
@@ -108,7 +108,7 @@ namespace DiskUsage
                 var head = new ListViewItem(Display.Size(g.Size) + " × " + g.Files.Count + " " + Plural(g.Files.Count, "копія", "копії", "копій") +
                                             "   —   зайве: " + Display.Size(g.Wasted))
                 {
-                    Tag = r, Font = dupHeaderFont, BackColor = Color.FromArgb(240, 243, 248), ImageIndex = -1
+                    Tag = r, Font = dupHeaderFont, BackColor = Theme.P.Band, ImageIndex = -1
                 };
                 head.SubItems.Add(Display.Size(g.Size));
                 head.SubItems.Add("");

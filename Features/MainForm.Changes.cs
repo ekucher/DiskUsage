@@ -141,7 +141,7 @@ namespace DiskUsage
             diffHeader = new Label
             {
                 Dock = DockStyle.Top, Height = Dpi(26), TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true,
-                Padding = new Padding(Dpi(8), 0, Dpi(8), 0), BackColor = Color.FromArgb(240, 243, 248),
+                Padding = new Padding(Dpi(8), 0, Dpi(8), 0), BackColor = Theme.P.Band,
                 Text = "Виберіть знімок і натисніть «Порівняти з поточним» (або подвійний клік), або виділіть два знімки."
             };
 
@@ -362,7 +362,7 @@ namespace DiskUsage
             if (diffList == null) { diffRows = new DiffRow[0]; return; }
             diffList.ReplaceRows(() => diffRows = new DiffRow[0], 0);
             diffHeader.Text = message;
-            diffHeader.ForeColor = SystemColors.ControlText;
+            diffHeader.ForeColor = Theme.P.SurfaceText;
         }
 
         void ShowDiff(List<DiffRow> rows)
@@ -376,7 +376,7 @@ namespace DiskUsage
             diffHeader.Text = diffTitle + "     було " + Display.Size(diffOld.Size) + ", стало " + Display.Size(diffNew.Size) +
                               ", зміна " + SignedSize(delta) + "   •   змін: " + Display.Num(diffRows.Length) +
                               (incomplete ? "   •   ⚠ дані неповні (скан перервано або є недоступні папки) — цифри приблизні" : "");
-            diffHeader.ForeColor = incomplete ? Color.DarkOrange : SystemColors.ControlText;
+            diffHeader.ForeColor = incomplete ? Theme.P.Warning : Theme.P.SurfaceText;
         }
 
         static string SignedSize(long delta)
@@ -390,9 +390,9 @@ namespace DiskUsage
             it.SubItems.Add(r.OldSize > 0 || r.Change != "нове" ? Display.Size(r.OldSize) : "—");
             it.SubItems.Add(r.NewSize > 0 || r.Change != "видалено" ? Display.Size(r.NewSize) : "—");
             var d = it.SubItems.Add(SignedSize(r.Delta));
-            d.ForeColor = r.Delta > 0 ? Color.FromArgb(200, 30, 30) : r.Delta < 0 ? Color.FromArgb(20, 130, 50) : SystemColors.WindowText;
+            d.ForeColor = r.Delta > 0 ? Theme.P.Error : r.Delta < 0 ? Theme.P.Good : Theme.P.WindowText;
             var k = it.SubItems.Add(r.Change + (r.Incomplete ? ", дані неповні" : ""));
-            if (r.Incomplete) k.ForeColor = Color.DarkOrange;
+            if (r.Incomplete) k.ForeColor = Theme.P.Warning;
             return it;
         }
 

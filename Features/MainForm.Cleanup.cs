@@ -36,7 +36,7 @@ namespace DiskUsage
             cleanRun.Click += (s, e) => CleanSelected();
             cleanExternal = new ToolStripButton("Запустити засіб Windows…") { Enabled = false, ToolTipText = "Для категорій, які очищує сама Windows (DISM, «Очищення диска», powercfg)" };
             cleanExternal.Click += (s, e) => RunExternalCleanup(SelectedCleanupItem());
-            cleanSummary = new ToolStripLabel { Alignment = ToolStripItemAlignment.Right, ForeColor = Color.DimGray };
+            cleanSummary = Theme.Role(new ToolStripLabel { Alignment = ToolStripItemAlignment.Right }, ThemeRole.Muted);
             bar.Items.AddRange(new ToolStripItem[] { cleanRefresh, cleanStop, new ToolStripSeparator(), cleanRun, cleanExternal, cleanSummary });
 
             cleanList = new BufferedListView { CheckBoxes = true, MultiSelect = false, ShowItemToolTips = true };
@@ -57,9 +57,9 @@ namespace DiskUsage
             cleanDetails = new TextBox
             {
                 Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None,
-                BackColor = SystemColors.Window, Font = Font
+                BackColor = Theme.P.Window, Font = Font
             };
-            var detailsPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(Dpi(10)), BackColor = SystemColors.Window };
+            var detailsPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(Dpi(10)), BackColor = Theme.P.Window };
             detailsPanel.Controls.Add(cleanDetails);
 
             var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = Dpi(5) };
@@ -160,13 +160,13 @@ namespace DiskUsage
             {
                 var row = new ListViewItem(it.Title) { Tag = it, UseItemStyleForSubItems = false, ToolTipText = it.Description };
                 bool tool = !Checkable(it);
-                if (tool) row.ForeColor = Color.DimGray;
+                if (tool) row.ForeColor = Theme.P.Muted;
                 row.SubItems.Add(CleanableText(it));
                 row.SubItems.Add(it.SizeKnown && it.Action != CleanupAction.EmptyRecycleBin && it.Paths.Count > 0 ? (it.Approximate ? "≈ " : "") + Display.Size(it.Size) : "");
                 var st = row.SubItems.Add(CleanupStateText(it));
-                if (it.Warning.Length > 0) st.ForeColor = Color.DarkOrange;
-                else if (it.Status.Length > 0) st.ForeColor = Color.Firebrick;
-                else if (tool) st.ForeColor = Color.DimGray;
+                if (it.Warning.Length > 0) st.ForeColor = Theme.P.Warning;
+                else if (it.Status.Length > 0) st.ForeColor = Theme.P.Error;
+                else if (tool) st.ForeColor = Theme.P.Muted;
                 row.Checked = !tool && wasChecked.Contains(it.Id);
                 row.Selected = it.Id == selectedId;
                 cleanList.Items.Add(row);

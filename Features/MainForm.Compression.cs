@@ -86,7 +86,7 @@ namespace DiskUsage
             radios[Array.IndexOf(Kinds, CompressionKind.Xpress8K)].Checked = true;
             info = new Label
             {
-                AutoSize = true, MaximumSize = new Size(w, 0), ForeColor = Color.DimGray, Margin = new Padding(0, u / 2, 0, 0),
+                AutoSize = true, MaximumSize = new Size(w, 0), ForeColor = Theme.P.Muted, Margin = new Padding(0, u / 2, 0, 0),
                 Text = "XPRESS і LZX (як CompactOS) підходять для файлів, які лише читаються: програм, ігор, архівів документів. " +
                        "Файл, у який пишуть, Windows розпаковує. Класичне NTFS стискає прозоро й для змінюваних файлів, але слабше. " +
                        "Уже стиснені формати (zip, jpg, mp4, docx…) не виграють."
@@ -145,7 +145,7 @@ namespace DiskUsage
         {
             estimating = false;
             bar.Visible = false;
-            status.ForeColor = Color.Firebrick;
+            status.ForeColor = Theme.P.Error;
             status.Text = "Цю папку стискати не можна. " + reason;
         }
 
@@ -155,7 +155,7 @@ namespace DiskUsage
             bar.Visible = false;
             if (error != null || est == null || est.Refused || est.Cancelled)
             {
-                status.ForeColor = Color.Firebrick;
+                status.ForeColor = Theme.P.Error;
                 status.Text = error ?? (est != null && est.Note.Length > 0 ? est.Note : "Оцінку не завершено.");
                 return;
             }

@@ -53,11 +53,11 @@ namespace DiskUsage
                 List<HealthInfo> list;
                 if (d != null && driveHealth.TryGetValue(d.RootDirectory.FullName, out list) && list.Count > 0) level = Worst(list).Level;
                 bool sel = e.Item.Selected;
-                using (var bg = new SolidBrush(sel ? SystemColors.Highlight : SystemColors.Window)) e.Graphics.FillRectangle(bg, e.Bounds);
-                Color fg = sel ? SystemColors.HighlightText
-                         : level == HealthLevel.Bad ? Color.FromArgb(200, 30, 30)
-                         : level == HealthLevel.Warning ? Color.FromArgb(220, 110, 0)
-                         : level == HealthLevel.Good ? Color.FromArgb(20, 130, 50) : Color.DimGray;
+                using (var bg = new SolidBrush(sel ? Theme.P.Selection : Theme.P.Window)) e.Graphics.FillRectangle(bg, e.Bounds);
+                Color fg = sel ? Theme.P.SelectionText
+                         : level == HealthLevel.Bad ? Theme.P.Error
+                         : level == HealthLevel.Warning ? Theme.P.Warning
+                         : level == HealthLevel.Good ? Theme.P.Good : Theme.P.Muted;
                 var r = new Rectangle(e.Bounds.X + Dpi(4), e.Bounds.Y, e.Bounds.Width - Dpi(6), e.Bounds.Height);
                 TextRenderer.DrawText(e.Graphics, e.SubItem.Text, level >= HealthLevel.Warning ? healthFont : drivesList.Font, r, fg,
                                       TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
@@ -182,7 +182,7 @@ namespace DiskUsage
                 var text = new TextBox
                 {
                     Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
-                    Font = new Font("Consolas", 9.5f), BackColor = SystemColors.Window,
+                    Font = new Font("Consolas", 9.5f), BackColor = Theme.P.Window,
                     Text = known ? HealthReport(root, list) : "Читаю стан диска (SMART, Windows)… це може тривати кілька секунд."
                 };
                 var close = new Button { Text = "Закрити", AutoSize = true, DialogResult = DialogResult.Cancel };

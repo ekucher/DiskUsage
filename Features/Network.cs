@@ -252,7 +252,7 @@ namespace DiskUsage
             foreach (var d in Drives.NotReadyNetwork())
             {
                 string root = d.RootDirectory.FullName;
-                var it = new ListViewItem(root) { Tag = d, ForeColor = Color.Gray, Name = DisconnectedKey };
+                var it = new ListViewItem(root) { Tag = d, ForeColor = Theme.P.Muted, Name = DisconnectedKey };
                 it.SubItems.Add("");
                 it.SubItems.Add("Мережевий / не підключено");
                 it.SubItems.Add("NAS / мережа");
