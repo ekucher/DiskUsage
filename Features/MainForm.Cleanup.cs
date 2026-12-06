@@ -60,6 +60,8 @@ namespace DiskUsage
                 BackColor = Theme.P.Window, Font = Font
             };
             var detailsPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(Dpi(10)), BackColor = Theme.P.Window };
+            Theme.Back(cleanDetails, BackRole.Window);
+            Theme.Back(detailsPanel, BackRole.Window);
             detailsPanel.Controls.Add(cleanDetails);
 
             var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = Dpi(5) };

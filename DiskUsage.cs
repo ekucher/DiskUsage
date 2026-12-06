@@ -2217,7 +2217,7 @@ namespace DiskUsage
 
             Icon = LoadAppIcon();
 
-            Theme.SetMode(ParseThemeMode(AppSettings.GetString(ThemeKey, "system")));
+            Theme.SetMode(Theme.Parse(AppSettings.GetString(ThemeKey, "system")));
             BuildIcons();
             BuildUi();
             LoadDrives();
@@ -2281,12 +2281,6 @@ namespace DiskUsage
         const string ThemeKey = "Theme";
         ToolStripDropDownButton btnTheme;
 
-        static ThemeMode ParseThemeMode(string s)
-        {
-            return string.Equals(s, "dark", StringComparison.OrdinalIgnoreCase) ? ThemeMode.Dark
-                 : string.Equals(s, "light", StringComparison.OrdinalIgnoreCase) ? ThemeMode.Light : ThemeMode.System;
-        }
-
         ToolStripDropDownButton BuildThemeButton()
         {
             btnTheme = new ToolStripDropDownButton("Тема") { Alignment = ToolStripItemAlignment.Right, ToolTipText = "Світла, темна або як у Windows" };
@@ -2307,18 +2301,19 @@ namespace DiskUsage
         void ChooseTheme(ThemeMode mode)
         {
             Theme.SetMode(mode);
-            AppSettings.SetString(ThemeKey, mode == ThemeMode.Dark ? "dark" : mode == ThemeMode.Light ? "light" : "system");
+            AppSettings.SetString(ThemeKey, Theme.Key(mode));
         }
 
         /// <summary>Для перевірочного стенду: вмикає тему за назвою без запису в налаштування.</summary>
-        void ApplyThemeForTest(string name) { Theme.SetMode(ParseThemeMode(name)); }
+        void ApplyThemeForTest(string name) { Theme.SetMode(Theme.Parse(name)); }
 
         /// <summary>Тема Windows або висока контрастність змінились: «Як у Windows» і режим контрастності оновлюються наживо.</summary>
         void OnSystemPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
         {
-            if (e.Category != Microsoft.Win32.UserPreferenceCategory.General && e.Category != Microsoft.Win32.UserPreferenceCategory.Color) return;
-            if (IsDisposed || !IsHandleCreated) return;
-            BeginInvoke((MethodInvoker)(() => { if (Theme.Mode == ThemeMode.System || Theme.HighContrast != (Theme.P == Palette.HighContrast)) Theme.SetMode(Theme.Mode); }));
+            if (e.Category != Microsoft.Win32.UserPreferenceCategory.General && e.Category != Microsoft.Win32.UserPreferenceCategory.Color &&
+                e.Category != Microsoft.Win32.UserPreferenceCategory.Accessibility) return;
+            try { BeginInvoke((MethodInvoker)(() => { if (!IsDisposed) Theme.Refresh(); })); }
+            catch (InvalidOperationException) { }   // вікно саме закривається
         }
 
         void OnThemeChanged()
@@ -2328,7 +2323,6 @@ namespace DiskUsage
             foreach (var lv in new[] { folderList, filesList, drivesList, snapList, diffList, dupList, cleanList })
                 if (lv != null) lv.Invalidate();
             if (cleanList != null && cleanItems != null) FillCleanupList();
-            if (treemap != null) treemap.Rebuild();
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -2450,6 +2444,7 @@ namespace DiskUsage
                 Font = new Font("Segoe UI Semibold", 9.5f), AutoEllipsis = true,
                 Text = "Оберіть диск (вкладка «Диски» — подвійний клік) або папку для аналізу"
             };
+            Theme.Back(pathLabel, BackRole.Band);
 
             // Статус
             var ss = new StatusStrip { Renderer = new ThemedRenderer() };

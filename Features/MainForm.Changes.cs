@@ -164,6 +164,7 @@ namespace DiskUsage
                 Padding = new Padding(Dpi(8), 0, Dpi(8), 0), BackColor = Theme.P.Band,
                 Text = "Виберіть знімок і натисніть «Порівняти з поточним» (або подвійний клік), або виділіть два знімки."
             };
+            Theme.Back(diffHeader, BackRole.Band);
 
             var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterWidth = Dpi(5) };
             split.Panel1.Controls.Add(snapList);

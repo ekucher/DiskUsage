@@ -180,11 +180,35 @@ namespace DiskUsage
 
         /// <summary>Вмикає режим теми й повідомляє підписників. Режим високої контрастності Windows завжди дає світлу тему
         /// із системними кольорами: свою палітру в ньому не нав'язуємо.</summary>
+        public static ThemeMode Parse(string s)
+        {
+            return string.Equals(s, "dark", StringComparison.OrdinalIgnoreCase) ? ThemeMode.Dark
+                 : string.Equals(s, "light", StringComparison.OrdinalIgnoreCase) ? ThemeMode.Light : ThemeMode.System;
+        }
+
+        public static string Key(ThemeMode mode)
+        {
+            return mode == ThemeMode.Dark ? "dark" : mode == ThemeMode.Light ? "light" : "system";
+        }
+
+        static Palette Pick(ThemeMode mode)
+        {
+            if (HighContrast) return Palette.HighContrast;
+            bool dark = mode == ThemeMode.Dark || (mode == ThemeMode.System && SystemIsDark());
+            return dark ? Palette.DarkTheme : Palette.Light;
+        }
+
+        /// <summary>Перераховує палітру за системними налаштуваннями; якщо вона не змінилась — нічого не робить (без мерехтіння).</summary>
+        public static void Refresh()
+        {
+            if (Pick(Mode) != P) SetMode(Mode);
+        }
+
         public static void SetMode(ThemeMode mode)
         {
             Mode = mode;
-            bool dark = !HighContrast && (mode == ThemeMode.Dark || (mode == ThemeMode.System && SystemIsDark()));
-            P = HighContrast ? Palette.HighContrast : dark ? Palette.DarkTheme : Palette.Light;
+            P = Pick(mode);
+            bool dark = P.Dark;
             SetAppMode(dark);
             Prune();
             foreach (var kv in roles) SetFore(kv.Key, Of(kv.Value));
@@ -272,17 +296,19 @@ namespace DiskUsage
         }
 
         /// <summary>Тема візуальних стилів для рідного елемента: темні смуги прокрутки й поля або звичайний «Explorer».</summary>
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Control, object> hooked = new System.Runtime.CompilerServices.ConditionalWeakTable<Control, object>();
+
         public static void StyleNative(Control c)
         {
             if (c == null) return;
-            if (!c.IsHandleCreated)
+            object marker;
+            if (!hooked.TryGetValue(c, out marker))
             {
-                // Дескриптор з'явиться пізніше (вкладка ще не показувалась): застосуємо тоді
-                EventHandler once = null;
-                once = (s, e) => { c.HandleCreated -= once; StyleNative(c); };
-                c.HandleCreated += once;
-                return;
+                // Один постійний обробник: тема застосується й після перестворення дескриптора
+                hooked.Add(c, new object());
+                c.HandleCreated += (s, e) => StyleNative((Control)s);
             }
+            if (!c.IsHandleCreated) return;
             string name = P.Dark ? (c is ComboBox ? "DarkMode_CFD" : "DarkMode_Explorer") : (c is ComboBox ? "CFD" : "Explorer");
             AllowDark(c.Handle, P.Dark);
             try { SetWindowTheme(c.Handle, name, null); }

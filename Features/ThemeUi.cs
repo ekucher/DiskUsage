@@ -327,6 +327,7 @@ namespace DiskUsage
 
         static void Redraw()
         {
+            items.RemoveAll(kv => kv.Key.IsDisposed);
             foreach (var kv in items) Apply(kv.Key, kv.Value);
         }
     }
