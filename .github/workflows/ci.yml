@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build
+        shell: cmd
+        run: |
+          call build.cmd > build.log 2>&1
+          set RC=%ERRORLEVEL%
+          type build.log
+          exit /b %RC%
+
+      - name: Fail on compiler warnings
+        shell: pwsh
+        run: |
+          if (Select-String -Path build.log -Pattern 'warning CS' -Quiet) {
+            Write-Error 'Збірка має бути без попереджень компілятора.'
+          }
+
+      - name: Check the exe was produced
+        shell: pwsh
+        run: |
+          if (-not (Test-Path DiskUsage.exe)) { Write-Error 'DiskUsage.exe не створено.' }
+          (Get-Item DiskUsage.exe).VersionInfo | Format-List FileVersion
+
+      - name: Commit messages carry no tool attribution
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $msgs = git log "origin/$env:GITHUB_BASE_REF..HEAD" --format='%B'
+          $bad = $msgs | Select-String -Pattern 'Co-Authored-By: Claude|Claude-Session|Generated with Claude Code'
+          if ($bad) { $bad; Write-Error 'У повідомленнях комітів не має бути слідів інструментів генерації.' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DiskUsage
+          path: DiskUsage.exe
