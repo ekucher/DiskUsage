@@ -21,7 +21,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Disk Usage")]
 [assembly: System.Reflection.AssemblyProduct("Disk Usage")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
 
 namespace DiskUsage
 {
@@ -2212,9 +2212,8 @@ namespace DiskUsage
             Text = "Disk Usage — що займає місце на дисках";
             Font = new Font("Segoe UI", 9f);
             using (var g = CreateGraphics()) dpiScale = g.DpiX / 96f;
-            Size = new Size(Dpi(1280), Dpi(800));
             MinimumSize = new Size(Dpi(700), Dpi(450));
-            StartPosition = FormStartPosition.CenterScreen;
+            RestoreWindowPlacement();
 
             Icon = LoadAppIcon();
 
@@ -2230,8 +2229,46 @@ namespace DiskUsage
             timer.Tick += (s, e) => UpdateProgress();
 
             Load += (s, e) => { split.SplitterDistance = (int)(split.Width * 0.58); };   // щоб усі колонки списку були видні
-            Shown += (s, e) => { if (!string.IsNullOrEmpty(this.startPath)) StartScan(this.startPath); };
-            FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; CancelBackgroundTools(); };
+            Shown += (s, e) =>
+            {
+                int tab;
+                if (int.TryParse(AppSettings.GetString(TabKey, "0"), out tab) && tab >= 0 && tab < tabs.TabCount) tabs.SelectedIndex = tab;
+                if (!string.IsNullOrEmpty(this.startPath)) StartScan(this.startPath);
+            };
+            FormClosing += (s, e) => { if (scanner != null) scanner.Cancel = true; CancelBackgroundTools(); SaveWindowPlacement(); };
+        }
+
+        const string BoundsKey = "Window", MaximizedKey = "Maximized", TabKey = "Tab";
+
+        /// <summary>Розмір і місце вікна з минулого запуску; якщо вони не потрапляють на жоден монітор — вікно по центру,
+        /// 1280×800 або 80% робочої області, якщо екран менший.</summary>
+        void RestoreWindowPlacement()
+        {
+            var work = Screen.PrimaryScreen.WorkingArea;
+            var size = new Size(Math.Min(Dpi(1280), work.Width * 8 / 10 > Dpi(1280) ? Dpi(1280) : work.Width * 8 / 10),
+                                Math.Min(Dpi(800), work.Height * 8 / 10 > Dpi(800) ? Dpi(800) : work.Height * 8 / 10));
+            if (work.Width >= Dpi(1280) && work.Height >= Dpi(800)) size = new Size(Dpi(1280), Dpi(800));
+            Size = size;
+            StartPosition = FormStartPosition.CenterScreen;
+            string[] p = AppSettings.GetString(BoundsKey, "").Split(',');
+            int x, y, w, h;
+            if (p.Length != 4 || !int.TryParse(p[0], out x) || !int.TryParse(p[1], out y) || !int.TryParse(p[2], out w) || !int.TryParse(p[3], out h)) return;
+            var r = new Rectangle(x, y, w, h);
+            if (w < MinimumSize.Width || h < MinimumSize.Height) return;
+            // Видимою має бути смуга заголовка хоча б на одному моніторі
+            var title = new Rectangle(r.X, r.Y, r.Width, 40);
+            if (!Screen.AllScreens.Any(sc => sc.WorkingArea.IntersectsWith(title))) return;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = r;
+            if (AppSettings.GetBool(MaximizedKey, false)) WindowState = FormWindowState.Maximized;
+        }
+
+        void SaveWindowPlacement()
+        {
+            var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            AppSettings.SetString(BoundsKey, b.X + "," + b.Y + "," + b.Width + "," + b.Height);
+            AppSettings.SetBool(MaximizedKey, WindowState == FormWindowState.Maximized);
+            if (tabs != null) AppSettings.SetString(TabKey, tabs.SelectedIndex.ToString());
         }
 
         const string ThemeKey = "Theme";
