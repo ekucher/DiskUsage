@@ -59,18 +59,40 @@ namespace DiskUsage
             return host.Length > 0 ? host : null;
         }
 
-        /// <summary>Затримка ICMP до сервера, мс; -1 — не відповідає (або ping заборонено). Викликати не з UI-потоку.</summary>
+        const int SmbPort = 445, ProbeTimeoutMs = 1500;
+
+        /// <summary>Затримка до сервера, мс; -1 — не відповідає. Спершу ICMP ping, а якщо його заборонено (NAS нерідко його
+        /// блокує, а SMB працює), час TCP-з'єднання з портом SMB 445. Викликати не з UI-потоку.</summary>
         public static long PingMs(string host)
         {
             try
             {
                 using (var p = new Ping())
                 {
-                    var r = p.Send(host, 1500);
-                    return r.Status == IPStatus.Success ? r.RoundtripTime : -1;
+                    var r = p.Send(host, ProbeTimeoutMs);
+                    if (r.Status == IPStatus.Success) return r.RoundtripTime;
                 }
             }
-            catch { return -1; }
+            catch (PingException) { }
+            catch (System.Net.Sockets.SocketException) { }
+            return TcpConnectMs(host, SmbPort);
+        }
+
+        static long TcpConnectMs(string host, int port)
+        {
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                using (var c = new System.Net.Sockets.TcpClient())
+                {
+                    var ar = c.BeginConnect(host, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(ProbeTimeoutMs) || !c.Connected) return -1;
+                    c.EndConnect(ar);
+                    return sw.ElapsedMilliseconds;
+                }
+            }
+            catch (System.Net.Sockets.SocketException) { return -1; }
+            catch (ObjectDisposedException) { return -1; }
         }
 
         /// <summary>«Y:» або «Y:\папка» на відображеному мережевому диску.</summary>
@@ -185,6 +207,26 @@ namespace DiskUsage
             StartScan(p);
         }
 
+        const double RecentSnapshotHours = 6;
+
+        /// <summary>Сканування шару по мережі буває дуже довгим, а знімок «Зміни» від попереднього скану вже є. Якщо він свіжий
+        /// (менш ніж 6 годин), перед повторним скануванням показує його дані й питає, чи справді сканувати знову.
+        /// Показати сам знімок замість скану не можна: у ньому немає статистики типів і списку найбільших файлів.</summary>
+        bool ConfirmRecentRemoteRescan(string path)
+        {
+            List<SnapshotInfo> list;
+            try { list = Snapshots.List(path); } catch { return true; }
+            if (list.Count == 0) return true;
+            var last = list[0];
+            TimeSpan age = DateTime.Now - last.Taken;
+            if (age.TotalHours >= RecentSnapshotHours) return true;
+            string ago = age.TotalMinutes < 1 ? "щойно" : age.TotalHours < 1 ? Math.Round(age.TotalMinutes) + " хв тому" : Math.Round(age.TotalHours, 1) + " год тому";
+            return MessageBox.Show(this,
+                "Цей шар уже скановано " + ago + " (" + last.Taken.ToString("dd.MM.yyyy HH:mm") + "): " + Display.Size(last.TotalSize) + " на диску, файлів: " + Display.Num(last.Files) +
+                ".\nПовторне сканування по мережі може бути довгим і навантажить NAS.\n\nЗнімок збережено на вкладці «Зміни» — там видно, що змінилося відтоді.\n\nСканувати знову?",
+                "Шар уже скановано нещодавно", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
         /// <summary>Якщо шлях на мережевому шарі, показує пояснення і повертає true: виклик має перервати дію.</summary>
         bool BlockOnNetwork(string path, string title)
         {
@@ -251,9 +293,9 @@ namespace DiskUsage
                         {
                             if (gen != pingGeneration || item.ListView == null) return;
                             if (item.Name == DisconnectedKey)
-                                item.ToolTipText = "Диск відображено, але зараз не підключено. Сервер " + (ms >= 0 ? "відповідає (" + ms + " мс): відкрийте шар у Провіднику, щоб відновити з'єднання." : "не відповідає на ping: перевірте, чи ввімкнено NAS (ping міг бути заборонений — тоді спробуйте відкрити шар).");
+                                item.ToolTipText = "Диск відображено, але зараз не підключено. Сервер " + (ms >= 0 ? "відповідає (" + ms + " мс): відкрийте шар у Провіднику, щоб відновити з'єднання." : "не відповідає ні на ping, ні на порт SMB 445: перевірте, чи ввімкнено NAS.");
                             else
-                                item.SubItems[DrvColHealth].Text = ms >= 0 ? "Доступний, " + ms + " мс" : "Недоступний (немає ping)";
+                                item.SubItems[DrvColHealth].Text = ms >= 0 ? "Доступний, " + ms + " мс" : "Недоступний (ні ping, ні SMB)";
                             drivesList.Invalidate();
                         });
                     }

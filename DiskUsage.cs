@@ -67,6 +67,7 @@ namespace DiskUsage
         public int Error;          // код Win32 при читанні папки (0 — гаразд)
         public bool Incomplete;    // скан перервано («Стоп» або надто глибоко) тут або всередині
         public long UnreadDirs;    // скільки папок тут і всередині не вдалося прочитати
+        public long SkippedLinks;  // мережевий шар: посилання, пропущені прямо в цій папці (не рахуються й не обходяться)
         public long Size;          // місце на диску (AllocationSize)
         public long Logical;       // логічний розмір (EndOfFile)
         public long Files;
@@ -768,6 +769,7 @@ namespace DiskUsage
             long filesSize = 0, filesLogical = 0, fileCount = 0, smallSize = 0, smallLogical = 0, smallCount = 0;
             bool incomplete = false;
             long unread = err != 0 ? 1 : 0;
+            long skippedHere = 0;   // посилання на шарі, пропущені в цій папці (для позначки у списку)
             // Вік папки й групи дрібних файлів — середня дата зміни, зважена за розміром (для карти «за віком»)
             double ageSum = 0, ageWeight = 0, smallAgeSum = 0, smallAgeWeight = 0;
 
@@ -783,6 +785,7 @@ namespace DiskUsage
                         (remote || e.ReparseTag == Native.TAG_MOUNT_POINT || e.ReparseTag == Native.TAG_SYMLINK))
                     {
                         Interlocked.Increment(ref SkippedLinks);
+                        if (remote) skippedHere++;
                         continue;
                     }
                     subdirs.Add(new Node { Name = e.Name, Parent = dir, Kind = NodeKind.Dir });
@@ -795,6 +798,7 @@ namespace DiskUsage
                 {
                     // Символічне посилання на шарі: саме посилання не займає місця, ціль пораховано окремо (або лежить поза шаром)
                     Interlocked.Increment(ref SkippedLinks);
+                    skippedHere++;
                     size = 0; logical = 0;
                 }
                 else if (FirstSighting(e.FileId)) size = Native.OnDiskSize(path + e.Name, e);   // повтор жорсткого посилання файла не відкриваємо
@@ -864,6 +868,7 @@ namespace DiskUsage
             dir.Size = total; dir.Logical = logicalTotal; dir.Files = files; dir.Dirs = dirs;
             dir.Incomplete = incomplete;
             dir.UnreadDirs = unread;
+            dir.SkippedLinks = skippedHere;
             dir.Modified = WeightedAge(ageSum, ageWeight);
 
             kids.AddRange(subdirs);
@@ -2645,10 +2650,11 @@ namespace DiskUsage
         {
             // У назві показуємо лише власні проблеми вузла; «не прочитано всередині» — у рядку стану
             string problem = n.HasOwnProblem ? n.Problem : null;
-            var it = new ListViewItem(problem == null ? n.Name : n.Name + "   (" + problem + ")", IconFor(n)) { Tag = n };
+            string linkNote = problem == null && n.SkippedLinks > 0 ? "посилань пропущено: " + Display.Num(n.SkippedLinks) : null;
+            var it = new ListViewItem(problem != null ? n.Name + "   (" + problem + ")" : linkNote != null ? n.Name + "   (" + linkNote + ")" : n.Name, IconFor(n)) { Tag = n };
             if (n.Error != 0) it.ForeColor = Color.Firebrick;
             else if (n.Incomplete) it.ForeColor = Color.DarkOrange;
-            else if (n.IsGroup) it.ForeColor = Color.DimGray;
+            else if (n.IsGroup || linkNote != null) it.ForeColor = Color.DimGray;
             it.SubItems.Add(Display.Size(n.Size));
             it.SubItems.Add("");
             it.SubItems.Add(Display.Size(n.Logical));
@@ -2985,6 +2991,8 @@ namespace DiskUsage
                 return;
             }
 
+            if (remotePath && !ConfirmRecentRemoteRescan(path)) return;
+
             scanning = true;
             scanner = new Scanner();
             var sc = scanner;
@@ -3187,6 +3195,7 @@ namespace DiskUsage
             };
             if (current.IsGroup) parts.Add("Backspace — назад до папки");
             else parts.Add("папок: " + Display.Num(current.Dirs));
+            if (current.SkippedLinks > 0) parts.Add("символічних посилань пропущено в цій папці: " + Display.Num(current.SkippedLinks) + " (розмір не рахується)");
             if (current.Problem != null) parts.Add("⚠ " + current.Problem + (current.HasOwnProblem ? " — цифри неповні" : ""));
             if (current == rootNode && !rootNode.Incomplete && driveUsed > 0)
             {
@@ -3195,7 +3204,7 @@ namespace DiskUsage
                 parts.Add("зайнято на диску: " + Display.Size(driveUsed));
                 if (recycledBytes > 0) parts.Add("у кошику з цього сеансу: " + Display.Size(recycledBytes));
                 parts.Add(outside >= 0
-                    ? "поза скануванням: " + Display.Size(outside) + " (системні/недоступні файли, тіньові копії)"
+                    ? "поза скануванням: " + Display.Size(outside) + (Native.IsRemotePath(rootNode.Name) ? " (інші шари цього сховища та службові дані NAS)" : " (системні/недоступні файли, тіньові копії)")
                     : "знайдено на " + Display.Size(-outside) + " більше, ніж зайнято (диск змінився під час сканування?)");
             }
             pathLabel.Text = string.Join("   •   ", parts);
